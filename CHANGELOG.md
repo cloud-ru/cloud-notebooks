@@ -15,13 +15,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the random port could reach the pod's JupyterLab API without credentials.
 - `SECURITY.md` now documents this local trust boundary and names e-mail as the primary channel for
   reporting vulnerabilities.
+- Hardened SSH and server pre-seeding: strictly validate all OpenSSH `~/.ssh/config` and `known_hosts`
+  fields (preventing directive and `%`-token injection), stage pre-seed tarballs in a private `0700`
+  per-run directory under `$HOME` instead of `/tmp`, shell-quote remote commands, enforce HTTPS and
+  size/ETag bounds on pre-seed downloads, and write generated/copied SSH keys atomically with `0600`.
+- Hardened auth, console API, logging, and webview proxy: clear persisted SSO cookies on explicit
+  sign-out, drop stale workspace context on account switch, enforce HTTPS on console/notebook URLs,
+  validate API path segments, cap decompressed response sizes against decompression bombs, sanitize
+  downloaded log filenames and allowlist extensions, strip upstream `cloudru_shim_*` cookies on
+  WebSocket upgrades, block `same-site` cross-notebook navigations and cookie shadowing, restrict
+  webview `frame-src` and message origins, and expand secret redaction in logs and error toasts.
+- Hardened CI/release workflows: disabled persisted git credentials in CI and split `release.yml` into
+  a read-only `build` job and a minimal `publish` job.
 
 ### Changed
 
-- Dependencies refreshed: puppeteer-core 25 (drops the vulnerable but unused `extract-zip`,
-  `proxy-agent` and `zod@3` subtree), follow-redirects 1.16.2, TypeScript 7 and esbuild 0.28.
-  puppeteer-core 25 is ESM-only, so the extension now loads it lazily with `import()` on the first
-  sign-in or token refresh instead of at activation.
+- Dependencies refreshed: puppeteer-core 26.2 (ESM-only, loaded lazily with `import()` on the first
+  sign-in or token refresh instead of at activation), follow-redirects 1.16.2, TypeScript 7,
+  esbuild 0.28, vitest 5.1.2, `@types/node` 22.20.8, and updated pinned GitHub Actions.
 
 ## [0.1.2] - 2026-10-16
 

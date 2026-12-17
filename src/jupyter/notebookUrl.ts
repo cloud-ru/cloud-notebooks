@@ -15,13 +15,19 @@ export interface NotebookLocation {
 }
 
 /**
- * Absolute form of a `notebook.url` in either backend format: a legacy `http(s)://` URL is kept as is,
- * a bare host gets `https://` and a single trailing slash.
+ * Absolute HTTPS form of a `notebook.url` in either backend format: a legacy `https://` URL is kept
+ * as is, a bare host gets `https://` and a single trailing slash. Non-HTTPS schemes and embedded
+ * credentials are rejected.
  */
 export function toAbsoluteNotebookUrl(url: string): string {
   const trimmed = url.trim();
-  if (/^https?:\/\//i.test(trimmed)) return trimmed;
-  return `https://${trimmed.replace(/\/+$/, "")}/`;
+  const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) || /^[a-z][a-z0-9+.-]*:/i.test(trimmed);
+  const candidate = hasScheme ? trimmed : `https://${trimmed.replace(/\/+$/, "")}/`;
+  const parsed = new URL(candidate);
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
+    throw new Error(`Refusing non-HTTPS or credentialed notebook URL: ${parsed.protocol}//${parsed.host}`);
+  }
+  return candidate;
 }
 
 /** Split a notebook URL into its origin and server-root path prefix (strips a trailing lab/tree). */

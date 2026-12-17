@@ -12,7 +12,7 @@ import {
   isAllowedHost,
   isAllowedOrigin,
   isShimCookie,
-  readCookie,
+  readCookies,
   splitCredentials,
   tokenMatches,
   withoutShimCookies,
@@ -79,12 +79,29 @@ export class NotebookShim {
       timeout: 60_000,
     });
 
+    const sanitizeUpstreamHeaders = (headers: MutableHeaders): void => {
+      stripFramingHeaders(headers);
+      const rawSetCookie = headers["set-cookie"];
+      const setCookieList = Array.isArray(rawSetCookie)
+        ? rawSetCookie
+        : typeof rawSetCookie === "string"
+          ? [rawSetCookie]
+          : undefined;
+      const kept = setCookieList?.filter((line) => !isShimCookie(line));
+      if (kept?.length) headers["set-cookie"] = rewriteSetCookieForLocalhost(kept);
+      else delete headers["set-cookie"];
+    };
+
     this.proxy.on("proxyRes", (proxyRes, req) => {
-      stripFramingHeaders(proxyRes.headers as MutableHeaders);
-      const setCookie = proxyRes.headers["set-cookie"]?.filter((line) => !isShimCookie(line));
-      if (setCookie?.length) proxyRes.headers["set-cookie"] = rewriteSetCookieForLocalhost(setCookie);
-      else delete proxyRes.headers["set-cookie"];
-      opts.onTrace?.(req.method ?? "?", req.url ?? "?", proxyRes.statusCode ?? 0);
+      sanitizeUpstreamHeaders(proxyRes.headers as MutableHeaders);
+      const tracePath = (req.url ?? "?").split("?", 1)[0] ?? "?";
+      opts.onTrace?.(req.method ?? "?", tracePath, proxyRes.statusCode ?? 0);
+    });
+    // http-proxy's ws-incoming pass does not emit `proxyRes`, so sanitize WS upgrade / rejection
+    // response headers directly on `proxyReq` before http-proxy writes them to the client socket.
+    this.proxy.on("proxyReqWs", (proxyReq) => {
+      proxyReq.on("response", (res) => sanitizeUpstreamHeaders(res.headers as MutableHeaders));
+      proxyReq.on("upgrade", (proxyRes) => sanitizeUpstreamHeaders(proxyRes.headers as MutableHeaders));
     });
     this.proxy.on("error", (err, _req, res) => {
       opts.onError(err instanceof Error ? err : new Error(String(err)));
@@ -148,6 +165,10 @@ export class NotebookShim {
       return;
     }
     if (credentials.bootstrap !== undefined) {
+      if (req.method !== "GET") {
+        forbid(res);
+        return;
+      }
       this.bootstrap(res, credentials.bootstrap, credentials.cleanUrl);
       return;
     }
@@ -203,7 +224,7 @@ export class NotebookShim {
     const authorized =
       tokenMatches(headerToken, this.secret) ||
       tokenMatches(credentials.token, this.secret) ||
-      tokenMatches(readCookie(cookie, cookieName(this.port)), this.secret);
+      readCookies(cookie, cookieName(this.port)).some((value) => tokenMatches(value, this.secret));
     if (!authorized) return DENIED;
     if (headerToken !== undefined) delete req.headers.authorization;
     const rest = withoutShimCookies(cookie);

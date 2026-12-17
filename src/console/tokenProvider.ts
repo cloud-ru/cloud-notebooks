@@ -4,7 +4,7 @@ import type { Browser, PuppeteerNode } from "puppeteer-core" with { "resolution-
 import { isJwtExpired, JWT_EXPIRY_SKEW_MS, jwtAccountFingerprint, jwtExpiryMs } from "../auth/jwt";
 import { findChrome } from "../jupyter/chrome";
 import type { Logger } from "../util/logger";
-import { FIXED_KEY_COOKIE_FLAGS, retireFixedKeyCookies } from "./profileCookies";
+import { clearProfileCookies, FIXED_KEY_COOKIE_FLAGS, retireFixedKeyCookies } from "./profileCookies";
 
 const SIGNED_IN_KEY = "cloudru.console.signedIn";
 /** Fingerprint of the account the user signed in with (see jwtAccountFingerprint). */
@@ -32,6 +32,8 @@ interface CdpCookie {
   name: string;
   value: string;
   domain: string;
+  secure?: boolean;
+  path?: string;
 }
 
 export class TokenMintError extends Error {
@@ -104,6 +106,11 @@ export class ConsoleTokenProvider {
     return this.expiryAnnounced;
   }
 
+  /** Pinned account fingerprint of the active/last signed-in user, if known. */
+  get accountFingerprint(): string | undefined {
+    return this.deps.context.globalState.get<string>(ACCOUNT_KEY);
+  }
+
   /** Interactive sign-in: opens a real browser window and waits for the SSO cookie. Wrapped in a
    * cancellable progress notification so the user knows the extension is waiting on the browser, and
    * so cancelling actually closes the window instead of leaving it stranded for up to 5 minutes. */
@@ -155,6 +162,18 @@ export class ConsoleTokenProvider {
     for (const controller of this.activeMints) controller.abort();
     this.cached = undefined;
     this.expiryAnnounced = false; // explicit sign-out is not an "expired session"
+    const userDataDir = vscode.Uri.joinPath(this.deps.context.globalStorageUri, "console-profile").fsPath;
+    // Queue cookie removal behind any closing browser on `this.chain` so the next sign-in always
+    // prompts cleanly instead of reusing the previous user's SSO cookies, without deadlocking logout.
+    const wipeCookies = () => {
+      try {
+        clearProfileCookies(userDataDir);
+      } catch (err) {
+        this.deps.logger.warn(`Failed to clear Cloud.ru sign-in cookies on sign-out: ${errorText(err)}`);
+      }
+      return undefined;
+    };
+    this.chain = this.chain.then(wipeCookies, wipeCookies);
     await this.deps.context.globalState.update(SIGNED_IN_KEY, false);
     await this.deps.context.globalState.update(ACCOUNT_KEY, undefined);
     this.onDidChange.fire(false);
@@ -338,8 +357,18 @@ export class ConsoleTokenProvider {
       throw new TokenMintError("browser", "Не найден Chrome/Chromium. Укажите путь в «cloudru.notebook.chromePath».");
     }
     const consoleUrl = config.get<string>("console.url", DEFAULT_CONSOLE_URL);
+    let parsedConsoleUrl: URL;
+    try {
+      parsedConsoleUrl = new URL(consoleUrl);
+    } catch {
+      throw new TokenMintError("navigation", "Некорректный URL консоли Cloud.ru (cloudru.console.url).");
+    }
+    if (parsedConsoleUrl.protocol !== "https:" || parsedConsoleUrl.username || parsedConsoleUrl.password) {
+      throw new TokenMintError("navigation", "URL консоли Cloud.ru (cloudru.console.url) должен использовать HTTPS без учётных данных.");
+    }
     const userDataDir = vscode.Uri.joinPath(this.deps.context.globalStorageUri, "console-profile").fsPath;
-    fs.mkdirSync(userDataDir, { recursive: true });
+    fs.mkdirSync(userDataDir, { recursive: true, mode: 0o700 });
+    try { fs.chmodSync(userDataDir, 0o700); } catch { /* best-effort on non-POSIX */ }
     if (retireFixedKeyCookies(userDataDir)) {
       this.cookieStoreReset = true;
       this.deps.logger.info("Sign-in profile switched to the OS secret store; cookies saved under the fixed key were deleted.");
@@ -375,13 +404,13 @@ export class ConsoleTokenProvider {
       }
 
       const deadline = Date.now() + (interactive ? 300_000 : 30_000);
-      const host = new URL(consoleUrl).hostname.toLowerCase();
+      const host = parsedConsoleUrl.hostname.toLowerCase();
       let foreignAccountLogged = false;
       while (Date.now() < deadline) {
         if (signal.aborted || generation !== this.generation) return undefined;
         let cookies: CdpCookie[];
         try {
-          ({ cookies } = (await client.send("Network.getAllCookies")) as { cookies: CdpCookie[] });
+          ({ cookies } = (await client.send("Network.getCookies", { urls: [consoleUrl] })) as { cookies: CdpCookie[] });
         } catch (error) {
           if (signal.aborted) return undefined;
           throw new TokenMintError("network", `Не удалось проверить сессию Cloud.ru: ${String(error)}`);
@@ -439,13 +468,20 @@ export class ConsoleTokenProvider {
 /** Unexpired session cookies visible to the console host, most specific domain first: the console's
  * own cookie outranks one set on a parent domain, where any *.cloud.ru site could have planted it. */
 function sessionCookies(cookies: CdpCookie[], host: string): CdpCookie[] {
-  const candidates: { cookie: CdpCookie; domain: string }[] = [];
+  const candidates: { cookie: CdpCookie; domain: string; isRootPath: boolean }[] = [];
   for (const cookie of cookies) {
     const domain = cookie.domain?.replace(/^\./, "").toLowerCase();
     if (cookie.name !== SESSION_COOKIE || !cookie.value || isJwtExpired(cookie.value) || !domain) continue;
-    if (host === domain || host.endsWith(`.${domain}`)) candidates.push({ cookie, domain });
+    // Reject explicitly insecure cookies for an HTTPS console URL.
+    if (cookie.secure === false) continue;
+    if (cookie.path && cookie.path !== "/" && !cookie.path.startsWith("/")) continue;
+    if (host === domain || host.endsWith(`.${domain}`)) {
+      candidates.push({ cookie, domain, isRootPath: !cookie.path || cookie.path === "/" });
+    }
   }
-  return candidates.sort((a, b) => b.domain.length - a.domain.length).map(({ cookie }) => cookie);
+  return candidates
+    .sort((a, b) => (b.domain.length - a.domain.length) || (Number(b.isRootPath) - Number(a.isRootPath)))
+    .map(({ cookie }) => cookie);
 }
 
 /** `active` (recent input), not `focused`: a window left in front of an empty desk stays focused. Hosts

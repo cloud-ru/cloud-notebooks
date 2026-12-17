@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as vscode from "vscode";
 import { utils as sshUtils } from "ssh2";
 import type { NotebookHandlerResponse, WorkspaceContext } from "../api/types";
@@ -73,9 +73,10 @@ export class SshConfig {
     const id = JSON.stringify([host, port]);
     const encoded = key.toString("base64");
     const keys = this.context.globalState.get<Record<string, string>>(HOST_KEYS_KEY, {});
-    if (keys[id] === encoded) return generation === this.deps.getGeneration();
+    const existing = Object.hasOwn(keys, id) ? keys[id] : undefined;
+    if (existing === encoded) return generation === this.deps.getGeneration();
     const fingerprint = createHash("sha256").update(key).digest("base64").replace(/=+$/, "");
-    if (keys[id]) {
+    if (existing) {
       const RESET = "Сбросить доверие…";
       const choice = await vscode.window.showErrorMessage(
         `SSH-ключ сервера ${host}:${port} изменился (SHA256:${fingerprint}). Подключение отклонено. Проверьте новый отпечаток у администратора Cloud.ru перед сбросом доверия.`,
@@ -104,17 +105,20 @@ export class SshConfig {
     );
     if (choice !== TRUST || generation !== this.deps.getGeneration()) return false;
     const latest = this.context.globalState.get<Record<string, string>>(HOST_KEYS_KEY, {});
-    if (latest[id] && latest[id] !== encoded) return false;
+    if (Object.hasOwn(latest, id) && latest[id] !== encoded) return false;
     await this.context.globalState.update(HOST_KEYS_KEY, { ...latest, [id]: encoded });
     return generation === this.deps.getGeneration();
   }
 
   trustedHostKeyLine(host: string, port: number): string | undefined {
-    const encoded = this.context.globalState.get<Record<string, string>>(HOST_KEYS_KEY, {})[JSON.stringify([host, port])];
+    const keys = this.context.globalState.get<Record<string, string>>(HOST_KEYS_KEY, {});
+    const id = JSON.stringify([host, port]);
+    const encoded = Object.hasOwn(keys, id) ? keys[id] : undefined;
     if (!encoded) return undefined;
     const parsed = sshUtils.parseKey(Buffer.from(encoded, "base64"));
     if (parsed instanceof Error) return undefined;
-    return `[${host}]:${port} ${parsed.type} ${encoded}`;
+    const hostToken = port === 22 ? host : `[${host}]:${port}`;
+    return `${hostToken} ${parsed.type} ${encoded}`;
   }
 
   /** Build the SSH target for a notebook. With `interactive: false` (the kernel picker) it never opens
@@ -209,12 +213,12 @@ export class SshConfig {
 
   private async saveTarget(uid: string, target: PersistedTarget): Promise<void> {
     const all = this.context.globalState.get<Record<string, PersistedTarget>>(TARGETS_KEY, {});
-    all[uid] = target;
-    await this.context.globalState.update(TARGETS_KEY, all);
+    await this.context.globalState.update(TARGETS_KEY, { ...all, [uid]: target });
   }
 
   private loadTarget(uid: string): PersistedTarget | undefined {
-    return this.context.globalState.get<Record<string, PersistedTarget>>(TARGETS_KEY, {})[uid];
+    const all = this.context.globalState.get<Record<string, PersistedTarget>>(TARGETS_KEY, {});
+    return Object.hasOwn(all, uid) ? all[uid] : undefined;
   }
 
   /** Re-pick the private key and forget cached endpoints/targets, so the next connection re-captures
@@ -367,7 +371,7 @@ export class SshConfig {
     if (generation !== this.deps.getGeneration()) return undefined;
     const dest = vscode.Uri.joinPath(this.context.globalStorageUri, "ssh", `mlspace-${encodeURIComponent(ws.workspaceId)}.private_key`).fsPath;
     try {
-      await fs.promises.mkdir(path.dirname(dest), { recursive: true });
+      await fs.promises.mkdir(path.dirname(dest), { recursive: true, mode: 0o700 });
     } catch (err) {
       void vscode.window.showErrorMessage(`Не удалось подготовить хранилище SSH-ключа: ${(err as Error).message}`);
       return undefined;
@@ -382,8 +386,7 @@ export class SshConfig {
       return undefined;
     }
     try {
-      await fs.promises.writeFile(dest, withTrailingNewline(pair.private_key), { mode: 0o600 });
-      await fs.promises.chmod(dest, 0o600);
+      await writeSecretFile(dest, withTrailingNewline(pair.private_key));
     } catch (err) {
       this.deps.logger.error("[ssh] failed to store generated key", err);
       void vscode.window.showErrorMessage(`Новый ключ уже создан в Cloud.ru, но не сохранён локально: ${(err as Error).message}`);
@@ -414,8 +417,7 @@ export class SshConfig {
     });
     if (!uri) return;
     try {
-      await fs.promises.writeFile(uri.fsPath, withTrailingNewline(privateKey), { mode: 0o600 });
-      await fs.promises.chmod(uri.fsPath, 0o600);
+      await writeSecretFile(uri.fsPath, withTrailingNewline(privateKey));
     } catch (err) {
       void vscode.window.showErrorMessage(`Не удалось сохранить копию ключа: ${(err as Error).message}`);
     }
@@ -433,7 +435,8 @@ export class SshConfig {
     const region = notebook.region || "";
     const ws = this.deps.getWorkspace();
     const key = ws?.namespace ? JSON.stringify([ws.workspaceId, ws.namespace, region]) : undefined;
-    const override = key ? this.context.globalState.get<Record<string, SshEndpoint>>(ENDPOINTS_KEY, {})[key] : undefined;
+    const endpoints = this.context.globalState.get<Record<string, SshEndpoint>>(ENDPOINTS_KEY, {});
+    const override = key && Object.hasOwn(endpoints, key) ? endpoints[key] : undefined;
     if (override) {
       this.deps.logger.info(
         `[ssh] using saved endpoint override for region "${region}": ` +
@@ -495,8 +498,9 @@ export class SshConfig {
       return undefined;
     }
 
-    const port =
+    const rawPort =
       gateway.port ?? vscode.workspace.getConfiguration("cloudru").get<number>("ssh.port", DEFAULT_SSH_PORT);
+    const port = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : DEFAULT_SSH_PORT;
     this.deps.logger.info(
       `[ssh] auto-derived: ssh ${buildUsername(notebook.name, accountId)}@${gateway.url} -p ${port}`,
     );
@@ -537,8 +541,10 @@ export class SshConfig {
     const ws = this.deps.getWorkspace();
     if (!ws?.namespace) return; // an account-less selection cannot own a reusable override safely
     const all = this.context.globalState.get<Record<string, SshEndpoint>>(ENDPOINTS_KEY, {});
-    all[JSON.stringify([ws.workspaceId, ws.namespace, region])] = endpoint;
-    await this.context.globalState.update(ENDPOINTS_KEY, all);
+    await this.context.globalState.update(ENDPOINTS_KEY, {
+      ...all,
+      [JSON.stringify([ws.workspaceId, ws.namespace, region])]: endpoint,
+    });
   }
 
   private async promptEndpoint(): Promise<SshEndpoint | undefined> {
@@ -574,11 +580,34 @@ export class SshConfig {
       return undefined;
     }
     const config = vscode.workspace.getConfiguration("cloudru");
+    const rawPort = config.get<number>("ssh.port", DEFAULT_SSH_PORT);
+    const port = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : DEFAULT_SSH_PORT;
     return {
-      host: config.get<string>("ssh.host", DEFAULT_SSH_HOST),
-      port: config.get<number>("ssh.port", DEFAULT_SSH_PORT),
+      host: config.get<string>("ssh.host", DEFAULT_SSH_HOST).trim(),
+      port,
       accountId: input,
     };
+  }
+}
+
+/** Atomically write a private key with 0600 permissions, refusing to follow/replace a symlink. */
+async function writeSecretFile(filePath: string, content: string): Promise<void> {
+  try {
+    if ((await fs.promises.lstat(filePath)).isSymbolicLink()) {
+      throw new Error(`Refusing to overwrite symbolic link ${filePath}`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  const tempPath = path.join(path.dirname(filePath), `.${path.basename(filePath)}.cloudru-${randomUUID()}`);
+  try {
+    await fs.promises.writeFile(tempPath, content, { mode: 0o600, flag: "wx" });
+    await fs.promises.chmod(tempPath, 0o600).catch(() => undefined);
+    await fs.promises.rename(tempPath, filePath);
+  } finally {
+    await fs.promises.unlink(tempPath).catch((err: NodeJS.ErrnoException) => {
+      if (err.code !== "ENOENT") throw err;
+    });
   }
 }
 

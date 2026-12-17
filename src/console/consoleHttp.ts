@@ -37,11 +37,20 @@ export type HttpFetch = (
 // One agent for the process; it snapshots the system CA store once (see createUpstreamAgent).
 const agent = createUpstreamAgent(true);
 
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
 export const consoleFetch: HttpFetch = (url, init) => {
   if (init.signal?.aborted) return Promise.reject(new Error("Cloud.ru API request cancelled"));
-  const { promise, resolve, reject } = Promise.withResolvers<HttpResponse>();
   const target = new URL(url);
+  if (target.username || target.password) {
+    return Promise.reject(new ApiError("network", "Refusing console API URL with embedded credentials"));
+  }
   const isHttps = target.protocol === "https:";
+  const isLoopbackHttp = target.protocol === "http:" && LOOPBACK_HOSTS.has(target.hostname.toLowerCase());
+  if (!isHttps && !isLoopbackHttp) {
+    return Promise.reject(new ApiError("network", `Refusing insecure console API URL scheme "${target.protocol}"`));
+  }
+  const { promise, resolve, reject } = Promise.withResolvers<HttpResponse>();
   const timeoutMs = init.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
   let settled = false;
   let response: http.IncomingMessage | undefined;
@@ -120,15 +129,24 @@ export const consoleFetch: HttpFetch = (url, init) => {
 };
 
 function decode(body: Buffer, encoding: string | undefined): string {
-  switch (encoding) {
-    case "gzip":
-      return zlib.gunzipSync(body).toString("utf8");
-    case "deflate":
-      return zlib.inflateSync(body).toString("utf8");
-    case "br":
-      return zlib.brotliDecompressSync(body).toString("utf8");
-    default:
-      return body.toString("utf8");
+  const normalized = encoding?.trim().toLowerCase();
+  const limit = { maxOutputLength: MAX_RESPONSE_BYTES };
+  try {
+    switch (normalized) {
+      case "gzip":
+        return zlib.gunzipSync(body, limit).toString("utf8");
+      case "deflate":
+        return zlib.inflateSync(body, limit).toString("utf8");
+      case "br":
+        return zlib.brotliDecompressSync(body, limit).toString("utf8");
+      default:
+        return body.toString("utf8");
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ERR_BUFFER_TOO_LARGE") {
+      throw new ApiError("network", "Cloud.ru API response exceeds the supported size");
+    }
+    throw err;
   }
 }
 

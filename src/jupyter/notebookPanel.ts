@@ -24,7 +24,7 @@ export function openNotebookPanel(opts: {
     "cloudruNotebook",
     opts.title,
     vscode.ViewColumn.Active,
-    { enableScripts: true, retainContextWhenHidden: true },
+    { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] },
   );
   panel.webview.html = renderHtml(opts.frameSrc, opts.frameOrigin);
   panelSources.set(panel, opts.frameSrc);
@@ -36,11 +36,13 @@ export function openNotebookPanel(opts: {
 }
 
 export function renderHtml(frameSrc: string, frameOrigin: string): string {
+  const safeOrigin = validateWebviewOrigin(frameOrigin);
+  const safeSrc = validateWebviewSrc(frameSrc);
   const nonce = randomBytes(16).toString("base64");
-  // Allow framing the shim origin (http://127.0.0.1:<port> locally, or the asExternalUri tunnel host).
+  // Allow framing ONLY this notebook's shim origin (http://127.0.0.1:<port> or its asExternalUri tunnel).
   const csp = [
     "default-src 'none'",
-    `frame-src ${frameOrigin} http://127.0.0.1:* http://localhost:*`,
+    `frame-src ${safeOrigin}`,
     "style-src 'unsafe-inline'",
     `script-src 'nonce-${nonce}'`,
   ].join("; ");
@@ -48,7 +50,7 @@ export function renderHtml(frameSrc: string, frameOrigin: string): string {
 <html lang="ru">
   <head>
     <meta charset="UTF-8" />
-    <meta http-equiv="Content-Security-Policy" content="${csp}" />
+    <meta http-equiv="Content-Security-Policy" content="${escapeHtml(csp)}" />
     <style>
       html, body { margin: 0; padding: 0; height: 100%; width: 100%; overflow: hidden; background: var(--vscode-editor-background); color: var(--vscode-editor-foreground); font-family: var(--vscode-font-family); }
       iframe { border: 0; height: 100vh; width: 100vw; display: block; }
@@ -60,7 +62,7 @@ export function renderHtml(frameSrc: string, frameOrigin: string): string {
   </head>
   <body>
     <div id="status" role="status" aria-live="polite"><span id="statusText">Загружаем приложение ноутбука…</span><div><button id="retry" type="button">Подключиться снова</button> <button id="output" type="button">Открыть диагностику</button></div></div>
-    <iframe id="notebook" title="Приложение ноутбука Cloud.ru" src="${escapeHtml(frameSrc)}" allow="clipboard-read; clipboard-write; cross-origin-isolated"></iframe>
+    <iframe id="notebook" title="Приложение ноутбука Cloud.ru" src="${escapeHtml(safeSrc)}" allow="clipboard-write; cross-origin-isolated"></iframe>
     <script nonce="${nonce}">
       const api = acquireVsCodeApi();
       const frame = document.getElementById('notebook');
@@ -70,6 +72,7 @@ export function renderHtml(frameSrc: string, frameOrigin: string): string {
       frame.addEventListener('load', () => { if (!disconnected) status.hidden = true; });
       frame.addEventListener('error', () => { disconnected = true; status.hidden = false; statusText.textContent = 'Не удалось загрузить страницу ноутбука.'; });
       window.addEventListener('message', (event) => {
+        if (event.source === frame.contentWindow || event.origin !== window.origin) return;
         if (event.data?.type === 'disconnected') {
           disconnected = true;
           status.hidden = false;
@@ -83,6 +86,22 @@ export function renderHtml(frameSrc: string, frameOrigin: string): string {
 </html>`;
 }
 
+function validateWebviewOrigin(origin: string): string {
+  const parsed = new URL(origin);
+  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.username || parsed.password) {
+    throw new Error(`Invalid webview frame origin: ${origin}`);
+  }
+  return parsed.origin;
+}
+
+function validateWebviewSrc(src: string): string {
+  const parsed = new URL(src);
+  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.username || parsed.password) {
+    throw new Error(`Invalid webview frame src: ${src}`);
+  }
+  return src;
+}
+
 function escapeHtml(value: string): string {
-  return value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+  return value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }

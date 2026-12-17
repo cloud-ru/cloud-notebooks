@@ -241,4 +241,10 @@ describe("autoshutdownModes", () => {
   it("treats a non-boolean shutdown_enabled as disabled (strict === true)", () => {
     expect(autoshutdownModes({ by_timer: { shutdown_enabled: "true" } })).toEqual([]);
   });
+
+  it("does not accept Object.prototype property names as known statuses", () => {
+    expect(normalizeStatus("toString")).toBe("unknown");
+    expect(normalizeStatus("constructor")).toBe("unknown");
+    expect(normalizeStatus("__proto__")).toBe("unknown");
+  });
 });

@@ -43,6 +43,10 @@ function isChildPath(parent: string, child: string): boolean {
   return parent !== child && (parent === "/" ? child.startsWith("/") : child.startsWith(`${parent}/`));
 }
 
+function isSafeEntryName(name: string): boolean {
+  return name.length > 0 && name !== "." && name !== ".." && !name.includes("/") && !name.includes("\0");
+}
+
 /**
  * A `FileSystemProvider` backed by SFTP. Each `cloudru-ssh://<authority>/<path>` authority is a
  * registered notebook SSH target. File ops map straight onto SFTP; `watch` is a no-op.
@@ -106,7 +110,9 @@ export class CloudruSshFsProvider implements vscode.FileSystemProvider {
     try {
       const sftp = await this.sftpFor(uri.authority);
       const entries = await call<FileEntry[]>((cb) => sftp.readdir(this.path(uri), (err, list) => cb(err, list)));
-      return entries.map((entry): [string, vscode.FileType] => [entry.filename, toFileType(entry.attrs)]);
+      return entries
+        .filter((entry) => isSafeEntryName(entry.filename))
+        .map((entry): [string, vscode.FileType] => [entry.filename, toFileType(entry.attrs)]);
     } catch (err) {
       throw toFsError(err, uri);
     }
@@ -257,6 +263,9 @@ export class CloudruSshFsProvider implements vscode.FileSystemProvider {
     if (recursive) {
       const entries = await call<FileEntry[]>((cb) => sftp.readdir(path, (err, list) => cb(err, list)));
       for (const entry of entries) {
+        if (!isSafeEntryName(entry.filename)) {
+          throw new Error(`Refusing unsafe SFTP directory entry "${entry.filename}"`);
+        }
         await this.remove(sftp, posix.join(path, entry.filename), true);
       }
     }
@@ -317,6 +326,9 @@ export class CloudruSshFsProvider implements vscode.FileSystemProvider {
 
 /** Child URI one path segment below `parent` (paths are POSIX in the cloudru-ssh scheme). */
 function withPath(parent: vscode.Uri, segment: string): vscode.Uri {
+  if (!isSafeEntryName(segment)) {
+    throw vscode.FileSystemError.NoPermissions(`Unsafe SFTP path segment "${segment}"`);
+  }
   const joined = posix.join(parent.path || "/", segment);
   return parent.with({ path: joined });
 }

@@ -13,7 +13,9 @@ describe("jwtExpiryMs", () => {
 
   it("returns undefined for malformed tokens", () => {
     expect(jwtExpiryMs("nope")).toBeUndefined();
+    expect(jwtExpiryMs(`h.${Buffer.from('{"exp":123}').toString("base64url")}`)).toBeUndefined();
     expect(jwtExpiryMs(makeJwt({ noexp: 1 }))).toBeUndefined();
+    expect(jwtExpiryMs(`h.${Buffer.from('{"exp":1e309}').toString("base64url")}.s`)).toBeUndefined();
   });
 });
 

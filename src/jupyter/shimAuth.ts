@@ -53,7 +53,9 @@ export function isAllowedOrigin(origin: string | undefined, port: number): boole
 /**
  * Cross-site browser requests may only be navigations: the webview frames the shim cross-site, but no
  * other page may get its fetches, subresources or WebSockets — which would carry the shim cookie —
- * through. Absent headers mean a non-browser client.
+ * through. `same-site` (another localhost port such as a second notebook iframe) is always refused,
+ * even on navigations, to prevent cross-notebook framing/cookie replay. Absent headers mean a
+ * non-browser client.
  */
 export function isAllowedFetchSite(headers: {
   "sec-fetch-site"?: string | undefined;
@@ -61,7 +63,7 @@ export function isAllowedFetchSite(headers: {
 }): boolean {
   const site = headers["sec-fetch-site"];
   if (site === undefined || site === "same-origin" || site === "none") return true;
-  return headers["sec-fetch-mode"] === "navigate";
+  return site === "cross-site" && headers["sec-fetch-mode"] === "navigate";
 }
 
 /** The credential of an `Authorization: token <secret>` header (scheme case-insensitive). */
@@ -72,13 +74,19 @@ export function authorizationToken(header: string | undefined): string | undefin
   return scheme ? value.slice(scheme[0].length) : undefined;
 }
 
-/** Value of the cookie `name` in a Cookie header. */
-export function readCookie(cookieHeader: string | undefined, name: string): string | undefined {
+/** All values of cookies named `name` in a Cookie header (in wire order). */
+export function readCookies(cookieHeader: string | undefined, name: string): string[] {
+  const values: string[] = [];
   for (const pair of cookieHeader?.split(";") ?? []) {
     const eq = pair.indexOf("=");
-    if (eq !== -1 && pair.slice(0, eq).trim() === name) return pair.slice(eq + 1).trim();
+    if (eq !== -1 && pair.slice(0, eq).trim() === name) values.push(pair.slice(eq + 1).trim());
   }
-  return undefined;
+  return values;
+}
+
+/** First value of the cookie `name` in a Cookie header. */
+export function readCookie(cookieHeader: string | undefined, name: string): string | undefined {
+  return readCookies(cookieHeader, name)[0];
 }
 
 /** Whether a cookie pair or Set-Cookie line names a shim credential cookie, whatever its port. */

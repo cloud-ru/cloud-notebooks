@@ -188,4 +188,23 @@ describe("consoleFetch response", () => {
       httpCjs.get = originalGet;
     }
   });
+
+  it("rejects cleartext HTTP for non-loopback hosts and embedded credentials", async () => {
+    await expect(
+      consoleFetch("http://console.cloud.ru/aicloud/ui/user/v1/workspaces/", { method: "GET", headers: {} }),
+    ).rejects.toMatchObject({ kind: "network" });
+    await expect(
+      consoleFetch("https://user:pass@console.cloud.ru/aicloud/ui/user/v1/workspaces/", { method: "GET", headers: {} }),
+    ).rejects.toMatchObject({ kind: "network" });
+  });
+
+  it("rejects gzip decompression bombs exceeding MAX_RESPONSE_BYTES", async () => {
+    const bomb = zlib.gzipSync(Buffer.alloc(65 * 1024 * 1024));
+    const port = await startServer((_req, res) => {
+      res.writeHead(200, { "content-encoding": "gzip" });
+      res.end(bomb);
+    });
+    const res = await consoleFetch(`http://127.0.0.1:${port}/`, { method: "GET", headers: { connection: "close" } });
+    await expect(res.text()).rejects.toMatchObject({ kind: "network" });
+  });
 });

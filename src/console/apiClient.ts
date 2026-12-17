@@ -10,6 +10,22 @@ import { type ConsoleNotebooksResponse, mapConsoleNotebook } from "./notebookMap
 import type { ResolvedHarborImage } from "./resumeBody";
 
 const NAMESPACE_HEADER = "cp-front-mlspace-env-jupyter-server";
+const SAFE_HOST_RE = /^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+/** Encode a single URL path segment after rejecting traversal (`.`/`..`), slashes, delimiters, and control chars. */
+function encodePathSegment(value: string, label: string): string {
+  if (
+    !value ||
+    value === "." ||
+    value === ".." ||
+    /[\\/?#]/.test(value) ||
+    CONTROL_CHAR_RE.test(value)
+  ) {
+    throw new ApiError("unknown", `Invalid ${label} parameter`);
+  }
+  return encodeURIComponent(value);
+}
 
 /**
  * Editable fields of a notebook (POST /notebooks/v2/{uid}/modify). The backend treats the payload as
@@ -89,7 +105,16 @@ export class ConsoleApiClient {
   /** All workspaces the signed-in user belongs to. Bootstrap call — no x-workspace-id. */
   async listWorkspaces(): Promise<ConsoleWorkspace[]> {
     const res = await this.send<unknown>("GET", `${this.baseUrl}/user/v1/workspaces/`, {});
-    if (!Array.isArray(res) || !res.every((ws) => ws && typeof ws.workspace_id === "string" && typeof ws.workspace_name === "string")) {
+    if (
+      !Array.isArray(res) ||
+      !res.every(
+        (ws) =>
+          ws &&
+          typeof ws.workspace_id === "string" &&
+          typeof ws.workspace_name === "string" &&
+          (ws.namespace === undefined || (typeof ws.namespace === "string" && !CONTROL_CHAR_RE.test(ws.namespace))),
+      )
+    ) {
       throw new ApiError("unknown", "Cloud.ru returned an invalid workspace list");
     }
     return res as ConsoleWorkspace[];
@@ -117,7 +142,7 @@ export class ConsoleApiClient {
   }
 
   async pauseNotebook(ws: WorkspaceContext, uid: string): Promise<void> {
-    await this.send<unknown>("POST", `${this.baseUrl}/notebooks/v4/${uid}/pause`, {
+    await this.send<unknown>("POST", `${this.baseUrl}/notebooks/v4/${encodePathSegment(uid, "notebook uid")}/pause`, {
       workspaceId: ws.workspaceId,
     });
   }
@@ -125,7 +150,7 @@ export class ConsoleApiClient {
   async resumeNotebook(ws: WorkspaceContext, namespace: string, body: unknown): Promise<void> {
     await this.send<unknown>(
       "POST",
-      `${this.baseUrl}/jup_web_app/v3/notebooks/${namespace}/resume_request`,
+      `${this.baseUrl}/jup_web_app/v3/notebooks/${encodePathSegment(namespace, "namespace")}/resume_request`,
       { workspaceId: ws.workspaceId, body },
     );
   }
@@ -174,15 +199,17 @@ export class ConsoleApiClient {
       `[ssh] notebooks/config: region "${regionKey}" → ${match?.ssh?.url ?? "—"} ` +
         `(available: ${regions.map((r) => r.key).filter(Boolean).join(", ")})`,
     );
-    const url = match?.ssh?.url;
-    if (!url) return undefined;
-    const port = Number(match.ssh?.port);
-    return Number.isFinite(port) && port > 0 ? { url, port } : { url };
+    const url = typeof match?.ssh?.url === "string" ? match.ssh.url.trim() : "";
+    if (!url || !SAFE_HOST_RE.test(url)) return undefined;
+    const port = Number(match?.ssh?.port);
+    return Number.isInteger(port) && port >= 1 && port <= 65535 ? { url, port } : { url };
   }
 
   /** Delete a notebook (async — poll the list until it disappears). */
   async deleteNotebook(ws: WorkspaceContext, uid: string): Promise<void> {
-    await this.send<unknown>("DELETE", `${this.baseUrl}/notebooks/v4/${uid}`, { workspaceId: ws.workspaceId });
+    await this.send<unknown>("DELETE", `${this.baseUrl}/notebooks/v4/${encodePathSegment(uid, "notebook uid")}`, {
+      workspaceId: ws.workspaceId,
+    });
   }
 
   /**
@@ -191,7 +218,7 @@ export class ConsoleApiClient {
    * that is why the payload carries description, s3_buckets and autoshutdown_config together.
    */
   async modifyNotebook(ws: WorkspaceContext, uid: string, body: ModifyNotebookPayload): Promise<void> {
-    await this.send<unknown>("POST", `${this.baseUrl}/notebooks/v2/${encodeURIComponent(uid)}/modify`, {
+    await this.send<unknown>("POST", `${this.baseUrl}/notebooks/v2/${encodePathSegment(uid, "notebook uid")}/modify`, {
       workspaceId: ws.workspaceId,
       body,
     });
@@ -219,8 +246,8 @@ export class ConsoleApiClient {
     if (params.stopDate !== undefined) query.set("stop_date", params.stopDate);
     query.set("asc", "true");
     const url =
-      `${this.baseUrl}/notebooks/v2/${encodeURIComponent(params.namespace)}` +
-      `/${encodeURIComponent(params.notebookName)}/logs/download?${query.toString()}`;
+      `${this.baseUrl}/notebooks/v2/${encodePathSegment(params.namespace, "namespace")}` +
+      `/${encodePathSegment(params.notebookName, "notebook name")}/logs/download?${query.toString()}`;
     // One-off request bypassing send(): this endpoint answers with a text attachment, not JSON.
     // Same auth policy as send(): one forced re-mint + retry after a 401.
     let response = await this.dispatch("GET", url, { workspaceId: ws.workspaceId }, false);
@@ -246,7 +273,7 @@ export class ConsoleApiClient {
   ): Promise<NotebookLogs> {
     const res = await this.send<Partial<NotebookLogs>>(
       "GET",
-      `${this.baseUrl}/notebooks/v2/${encodeURIComponent(namespace)}/${encodeURIComponent(notebookName)}` +
+      `${this.baseUrl}/notebooks/v2/${encodePathSegment(namespace, "namespace")}/${encodePathSegment(notebookName, "notebook name")}` +
         `/logs?region=${encodeURIComponent(region)}`,
       { workspaceId: ws.workspaceId },
     );

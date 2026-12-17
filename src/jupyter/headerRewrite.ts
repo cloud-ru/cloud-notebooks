@@ -7,13 +7,19 @@
 
 export type MutableHeaders = Record<string, string | string[] | undefined>;
 
-/** Remove only the `frame-ancestors` directive from a CSP value, preserving the others. */
+/** Remove only the `frame-ancestors` directive from a CSP header value (handling comma-separated policies). */
 export function removeFrameAncestors(csp: string): string {
   return csp
-    .split(";")
-    .map((directive) => directive.trim())
-    .filter((directive) => directive.length > 0 && !/^frame-ancestors\b/i.test(directive))
-    .join("; ");
+    .split(",")
+    .map((policy) =>
+      policy
+        .split(";")
+        .map((directive) => directive.trim())
+        .filter((directive) => directive.length > 0 && !/^frame-ancestors\b/i.test(directive))
+        .join("; "),
+    )
+    .filter((policy) => policy.length > 0)
+    .join(", ");
 }
 
 /**
@@ -48,12 +54,13 @@ export function stripFramingHeaders(headers: MutableHeaders): void {
  * Secure) to `Lax`. Path/HttpOnly/Expires are preserved.
  */
 export function rewriteSetCookieForLocalhost(setCookie: string[]): string[] {
-  return setCookie.map((cookie) =>
-    cookie
-      .split(";")
+  return setCookie.map((cookie) => {
+    const [nameValue, ...rawAttrs] = cookie.split(";");
+    const head = (nameValue ?? "").trim();
+    const attrs = rawAttrs
       .map((attr) => attr.trim())
-      .filter((attr) => attr.length > 0 && !/^secure$/i.test(attr) && !/^domain=/i.test(attr))
-      .map((attr) => (/^samesite=none$/i.test(attr) ? "SameSite=Lax" : attr))
-      .join("; "),
-  );
+      .filter((attr) => attr.length > 0 && !/^secure$/i.test(attr) && !/^domain\s*=/i.test(attr))
+      .map((attr) => (/^samesite\s*=\s*none$/i.test(attr) ? "SameSite=Lax" : attr));
+    return [head, ...attrs].filter((part) => part.length > 0).join("; ");
+  });
 }

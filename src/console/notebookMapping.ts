@@ -61,7 +61,7 @@ const KNOWN_STATUSES: Record<NotebookStatus, true> = {
 };
 
 function isKnownStatus(raw: string): raw is NotebookStatus {
-  return raw in KNOWN_STATUSES;
+  return Object.hasOwn(KNOWN_STATUSES, raw);
 }
 
 /** Whitelist a raw console status; anything unrecognized becomes `unknown`. */
@@ -134,11 +134,13 @@ const BUCKET_ALARM_STATUSES = new Set(["NOT_MOUNTED", "NOT_MOUNT_ERROR", "MOUNT_
 /** Normalize `s3_buckets` to our model; undefined when the console returned no list at all. */
 function mapBuckets(buckets: ConsoleNotebook["s3_buckets"]): NotebookBucket[] | undefined {
   if (!Array.isArray(buckets)) return undefined;
-  return buckets.map((b) => ({
-    name: b.bucket_name ?? "",
-    mountStatus: b.mount_status ?? "",
-    ...(b.access_rule !== undefined ? { accessRule: b.access_rule } : {}),
-  }));
+  return buckets
+    .filter((b): b is NonNullable<typeof b> => Boolean(b && typeof b === "object"))
+    .map((b) => ({
+      name: b.bucket_name ?? "",
+      mountStatus: b.mount_status ?? "",
+      ...(b.access_rule !== undefined ? { accessRule: b.access_rule } : {}),
+    }));
 }
 
 /** True when any mounted bucket is in an alarm mount status (mirrors the console's warning icon). */

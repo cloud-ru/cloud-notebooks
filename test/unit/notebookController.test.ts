@@ -36,12 +36,15 @@ vi.mock("../../src/jupyter/shim", () => ({ NotebookShim: class {
 vi.mock("../../src/jupyter/httpProbe", () => ({ probeHttpAlive: vi.fn(async () => true) }));
 vi.mock("node:http", async () => {
   const { EventEmitter } = await import("node:events");
-  return ({
-  get: (_opts: unknown, callback: (response: unknown) => void) => {
-    callback({ statusCode: probe.status, resume: vi.fn() });
-    return new EventEmitter();
-  },
-  });
+  class FakeClientRequest extends EventEmitter {
+    destroy = vi.fn();
+    end = vi.fn();
+    constructor(_opts: unknown, callback?: (response: unknown) => void) {
+      super();
+      if (callback) queueMicrotask(() => callback({ statusCode: probe.status, resume: vi.fn() }));
+    }
+  }
+  return { ClientRequest: FakeClientRequest };
 });
 
 import { NotebookViewController } from "../../src/jupyter/notebookController";

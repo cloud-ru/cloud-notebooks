@@ -18,6 +18,15 @@ describe("notebook webview", () => {
     expect(html).toContain('title="Приложение ноутбука Cloud.ru"');
     expect(html).toContain('src="http://localhost:1234/?x=&quot;"');
     expect(html).toContain("Соединение с ноутбуком потеряно");
+    expect(html).toContain("frame-src http://localhost:1234;");
+    expect(html).not.toContain("127.0.0.1:*");
+    expect(html).not.toContain("clipboard-read");
+    expect(html).toContain("event.source === frame.contentWindow || event.origin !== window.origin");
+  });
+
+  it("rejects malicious or non-HTTP frameOrigin / frameSrc inputs", () => {
+    expect(() => renderHtml("http://localhost:1234/", 'http://localhost:1234"; script-src *')).toThrow();
+    expect(() => renderHtml("javascript:alert(1)", "http://localhost:1234")).toThrow();
   });
 
   it("routes retry and diagnostics, retaining a working iframe when reopened", () => {
@@ -29,6 +38,12 @@ describe("notebook webview", () => {
     const output = vi.fn();
     const options = { title: "nb", frameSrc: "http://localhost:1234/", frameOrigin: "http://localhost:1234", onRetry: retry, onShowOutput: output };
     const created = openNotebookPanel(options) as never;
+    expect(createPanel).toHaveBeenCalledWith(
+      "cloudruNotebook",
+      "nb",
+      1,
+      expect.objectContaining({ localResourceRoots: [] }),
+    );
     const firstHtml = webview.html;
     onMessage({ type: "retry" });
     onMessage({ type: "output" });

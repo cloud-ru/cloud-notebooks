@@ -1,15 +1,16 @@
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import * as vscode from "vscode";
 import { ApiError } from "../api/errors";
 import type { NotebookHandlerResponse, WorkspaceContext } from "../api/types";
 import type { ConsoleApiClient, ConsoleWorkspace } from "../console/apiClient";
 import { ConsoleTokenProvider, NotSignedInError } from "../console/tokenProvider";
-import { isoDaysAgo } from "../console/logsFile";
+import { isoDaysAgo, sanitizeDownloadFileName } from "../console/logsFile";
 import { buildResumeBody, splitImageRef, type ResumeBody } from "../console/resumeBody";
 import { pollNotebookStatus, type PollOutcome } from "../console/pollLoop";
 import type { SessionStore } from "../session/sessionStore";
-import type { Logger } from "../util/logger";
+import { scrubSecrets, type Logger } from "../util/logger";
 import { NotebookTreeItem, type NotebooksTreeProvider } from "../views/notebooksTree";
 import { buildNotebookActions } from "../views/notebookActions";
 import type { NotebookViewController } from "../jupyter/notebookController";
@@ -63,7 +64,8 @@ export function registerCommands(deps: CommandDeps): vscode.Disposable[] {
           return;
         }
       }
-      return withErrorHandling(auth, logger, id in retryableReads, body, ...args);
+      const canRetry = () => !item || item.contextGeneration === session.getGeneration();
+      return withErrorHandling(auth, logger, id in retryableReads, canRetry, body, ...args);
     });
 
   const withNotebookOperation = async (item: NotebookTreeItem, work: () => Promise<void>): Promise<void> => {
@@ -91,8 +93,12 @@ export function registerCommands(deps: CommandDeps): vscode.Disposable[] {
 
   return [
     run("cloudru.signIn", async () => {
+      const previousAccount = auth.accountFingerprint;
       const ok = await auth.signIn();
       if (!ok) return;
+      if (previousAccount && auth.accountFingerprint !== previousAccount) {
+        await session.clear();
+      }
       if (!session.get()) await selectWorkspace(client, session, logger);
       const ws = session.get();
       if (ws) void refreshPreflightWarning(client, ws, tree, session.getGeneration());
@@ -333,11 +339,12 @@ export function registerCommands(deps: CommandDeps): vscode.Disposable[] {
       if (!choice) return;
       if (item.contextGeneration !== session.getGeneration()) return;
       const ws = session.get();
-      const absolute = toAbsoluteNotebookUrl(url);
-      const base = absolute.endsWith("/") ? absolute : `${absolute}/`;
+      const target = new URL(toAbsoluteNotebookUrl(url));
+      const basePath = target.pathname.endsWith("/") ? target.pathname : `${target.pathname}/`;
       const page = choice.label === LAB ? "lab/" : choice.label === TREE ? "tree/" : "";
-      const suffix = choice.label !== APP && ws ? `?ws=${encodeURIComponent(ws.workspaceId)}` : "";
-      await vscode.env.openExternal(vscode.Uri.parse(`${base}${page}${suffix}`));
+      target.pathname = `${basePath}${page}`;
+      if (choice.label !== APP && ws) target.searchParams.set("ws", ws.workspaceId);
+      await vscode.env.openExternal(vscode.Uri.parse(target.toString()));
     }),
 
     run("cloudru.showLogs", async (...args: unknown[]) => {
@@ -515,7 +522,17 @@ async function resolveResumeBody(
 
 /** Base console URL for "open in console" actions (create / monitoring). */
 function consoleWebUrl(): string {
-  return vscode.workspace.getConfiguration("cloudru").get<string>("console.url", "https://console.cloud.ru/");
+  const raw = vscode.workspace.getConfiguration("cloudru").get<string>("console.url", "https://console.cloud.ru/");
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error("Некорректный URL консоли Cloud.ru (cloudru.console.url).");
+  }
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
+    throw new Error("URL консоли Cloud.ru (cloudru.console.url) должен использовать HTTPS без учётных данных.");
+  }
+  return parsed.toString();
 }
 
 /** Open the notebook's logs (plus status/reason header) as a read-only log document. */
@@ -562,9 +579,10 @@ async function downloadNotebookLogs(
   if (!choice) return;
   const days = choice === DAY ? 1 : choice === DAYS3 ? 3 : 7;
 
+  const safeDefaultName = sanitizeDownloadFileName(`${notebook.name}.txt`, "notebook-logs.txt");
   const destination = await vscode.window.showSaveDialog({
     saveLabel: "Сохранить логи",
-    defaultUri: vscode.Uri.file(`${notebook.name}.txt`),
+    defaultUri: vscode.Uri.file(path.join(os.homedir(), safeDefaultName)),
   });
   if (!destination) return;
 
@@ -579,10 +597,30 @@ async function downloadNotebookLogs(
           startDate: isoDaysAgo(days),
         }),
     );
-    // Prefer a user-chosen name, but keep the server-side extension when the picked name has none.
-    const target = hasExtension(destination) ? destination : destination.with({ path: `${destination.path}.${extOf(fileName)}` });
-    await fs.promises.writeFile(target.fsPath, content, "utf8");
-    void vscode.window.showInformationMessage(`Логи «${notebook.name}» сохранены: ${target.path.split("/").pop()}`);
+    // Prefer a user-chosen name, but keep an allowlisted server-side extension when the picked name has none.
+    const appendedExt = !hasExtension(destination);
+    const target = appendedExt ? destination.with({ path: `${destination.path}.${extOf(fileName)}` }) : destination;
+    let targetExists = false;
+    try {
+      const stats = await fs.promises.lstat(target.fsPath);
+      if (stats.isSymbolicLink()) {
+        throw new Error(`Отказ записи по символической ссылке: ${target.fsPath}`);
+      }
+      targetExists = true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
+    if (appendedExt && targetExists) {
+      const OVERWRITE = "Перезаписать";
+      const confirm = await vscode.window.showWarningMessage(
+        `Файл «${path.basename(target.fsPath)}» уже существует. Перезаписать его?`,
+        { modal: true },
+        OVERWRITE,
+      );
+      if (confirm !== OVERWRITE) return;
+    }
+    await fs.promises.writeFile(target.fsPath, content, { encoding: "utf8", mode: 0o600 });
+    void vscode.window.showInformationMessage(`Логи «${notebook.name}» сохранены: ${path.basename(target.fsPath)}`);
   } catch (err) {
     void vscode.window.showErrorMessage(`Не удалось скачать логи «${notebook.name}»: ${errorMessage(err)}`);
   }
@@ -635,17 +673,19 @@ async function editNotebookDescription(
 }
 
 function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+  return scrubSecrets(err instanceof Error ? err.message : String(err));
 }
 
 function hasExtension(uri: vscode.Uri): boolean {
   return path.extname(uri.path).length > 0;
 }
 
-/** File extension from a file name, without the dot ("logs.txt" → "txt"). */
+const ALLOWED_LOG_EXTENSIONS = new Set(["txt", "log", "gz", "zip"]);
+
+/** Allowlisted file extension from a file name, without the dot ("logs.txt" → "txt"). */
 function extOf(fileName: string): string {
-  const ext = path.extname(fileName);
-  return ext.startsWith(".") ? ext.slice(1) : "txt";
+  const ext = path.extname(fileName).toLowerCase().slice(1);
+  return ALLOWED_LOG_EXTENSIONS.has(ext) ? ext : "txt";
 }
 
 /** Project preflight; treats any failure as active so a flaky preflight never blocks the user. */
@@ -764,6 +804,7 @@ async function withErrorHandling(
   auth: ConsoleTokenProvider,
   logger: Logger,
   retryable: boolean,
+  canRetry: () => boolean,
   body: (...args: unknown[]) => Promise<void>,
   ...args: unknown[]
 ): Promise<void> {
@@ -779,14 +820,16 @@ async function withErrorHandling(
       }
       if (err.kind === "network" && retryable) {
         const RETRY = "Повторить";
-        const choice = await vscode.window.showErrorMessage(err.message, RETRY);
-        if (choice === RETRY) await withErrorHandling(auth, logger, retryable, body, ...args);
+        const choice = await vscode.window.showErrorMessage(scrubSecrets(err.message), RETRY);
+        if (choice === RETRY && canRetry()) {
+          await withErrorHandling(auth, logger, retryable, canRetry, body, ...args);
+        }
         return;
       }
-      void vscode.window.showErrorMessage(err.message);
+      void vscode.window.showErrorMessage(scrubSecrets(err.message));
       return;
     }
     logger.error("Unexpected command error", err);
-    void vscode.window.showErrorMessage(`Cloud.ru: ${String(err)}`);
+    void vscode.window.showErrorMessage(`Cloud.ru: ${scrubSecrets(String(err))}`);
   }
 }

@@ -123,7 +123,13 @@ describe("NotebookShim", () => {
       seen.push({ method: req.method, url: req.url, headers: req.headers });
       podSockets.add(socket);
       socket.on("error", () => socket.destroy());
-      socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+      socket.write(
+        "HTTP/1.1 101 Switching Protocols\r\n" +
+          "Upgrade: websocket\r\n" +
+          "Connection: Upgrade\r\n" +
+          "Set-Cookie: cloudru_shim_9999=poison; Path=/\r\n" +
+          "Set-Cookie: _ws=1; Domain=pod.internal; Secure\r\n\r\n",
+      );
       socket.write("hello");
     });
     podPort = await listen(pod);
@@ -226,27 +232,41 @@ describe("NotebookShim", () => {
     expect(lastSeen().headers.authorization).toBeUndefined();
   });
 
-  it("strips the token parameter, keeps the others, and traces only the clean URL", async () => {
+  it("strips the token parameter, keeps the others, and traces only the path", async () => {
     const reply = await get(`/api/kernels?token=${token}&a=b`, { host: host() });
     expect(reply.status).toBe(200);
     expect(lastSeen().url).toBe("/api/kernels?a=b");
-    expect(onTrace).toHaveBeenLastCalledWith("GET", "/api/kernels?a=b", 200);
+    expect(onTrace).toHaveBeenLastCalledWith("GET", "/api/kernels", 200);
     expect(JSON.stringify(onTrace.mock.calls)).not.toContain(token);
   });
 
-  it("allows a cross-site browser request only as a navigation", async () => {
+  it("allows a cross-site browser request only as a navigation and refuses same-site navigations", async () => {
     const headers = { host: host(), cookie: shimCookie(), "sec-fetch-site": "cross-site" };
     expect((await get("/lab", { ...headers, "sec-fetch-mode": "cors" })).status).toBe(403);
     expect((await get("/lab", { ...headers, "sec-fetch-mode": "navigate" })).status).toBe(200);
+    expect(
+      (await get("/lab", { host: host(), cookie: shimCookie(), "sec-fetch-site": "same-site", "sec-fetch-mode": "navigate" })).status,
+    ).toBe(403);
   });
 
-  it("proxies an authenticated WebSocket upgrade without the token", async () => {
+  it("survives cookie shadowing when an invalid same-named cookie precedes the valid shim cookie", async () => {
+    const reply = await get("/lab", {
+      host: host(),
+      cookie: `cloudru_shim_${port}=shadow; ${shimCookie()}`,
+    });
+    expect(reply.status).toBe(200);
+  });
+
+  it("proxies an authenticated WebSocket upgrade without the token and strips upstream shim Set-Cookie", async () => {
     const before = seen.length;
     const ws = await upgrade(`/api/kernels/k1/channels?session_id=s1&token=${token}`, {
       Origin: `http://127.0.0.1:${port}`,
     });
     await vi.waitFor(() => expect(ws.received()).toContain("hello"));
     expect(ws.received()).toMatch(/^HTTP\/1\.1 101 Switching Protocols\r\n[\s\S]*\r\n\r\nhello$/);
+    expect(ws.received()).not.toContain("cloudru_shim_9999");
+    expect(ws.received()).toContain("_ws=1");
+    expect(ws.received()).not.toContain("Domain=pod.internal");
     expect(seen.slice(before).map((request) => request.url)).toEqual(["/api/kernels/k1/channels?session_id=s1"]);
     ws.socket.destroy();
   });
