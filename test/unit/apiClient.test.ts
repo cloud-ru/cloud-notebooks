@@ -317,4 +317,19 @@ describe("ConsoleApiClient auth retry", () => {
     });
     expect(captured).toHaveLength(2);
   });
+
+  it("rejects path-traversal or delimiter characters in path parameters and unsafe SSH gateway hosts", async () => {
+    const captured: Captured[] = [];
+    const client = makeClient(
+      { regions: [{ key: "SR008", ssh: { url: "evil.host\nProxyCommand id", port: 2222 } }] },
+      captured,
+    );
+    const ws = { workspaceId: "w1", workspaceName: "WS" };
+    await expect(client.pauseNotebook(ws, "../admin")).rejects.toMatchObject({ kind: "unknown" });
+    await expect(client.deleteNotebook(ws, "..")).rejects.toMatchObject({ kind: "unknown" });
+    await expect(client.resumeNotebook(ws, "ns/../../other", {})).rejects.toMatchObject({ kind: "unknown" });
+    await expect(client.modifyNotebook(ws, "id#frag", {})).rejects.toMatchObject({ kind: "unknown" });
+    expect(captured).toHaveLength(0);
+    expect(await client.getSshGatewayConfig(ws, "MT", "SR008")).toBeUndefined();
+  });
 });

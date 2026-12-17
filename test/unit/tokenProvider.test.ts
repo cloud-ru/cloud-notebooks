@@ -520,4 +520,23 @@ describe("ConsoleTokenProvider account pinning", () => {
     expect(await provider.getAccessToken(true)).toBe(current);
     provider.dispose();
   });
+
+  it("clears persisted SSO browser cookies on explicit sign-out", async () => {
+    const cookieFile = path.join(profile.dir, "Default", "Network", "Cookies");
+    fs.mkdirSync(path.dirname(cookieFile), { recursive: true });
+    fs.writeFileSync(cookieFile, "sso-cookie-db");
+    const provider = makeProvider(true);
+    await provider.signOut();
+    await vi.waitFor(() => expect(fs.existsSync(cookieFile)).toBe(false));
+    provider.dispose();
+  });
+
+  it("rejects non-HTTPS console.url settings before launching Chrome", async () => {
+    settings.set("console.url", "http://console.cloud.ru/");
+    const provider = makeProvider(true);
+    await expect(provider.getAccessToken()).rejects.toMatchObject({ name: "TokenMintError", reason: "navigation" });
+    expect(launch).not.toHaveBeenCalled();
+    settings.clear();
+    provider.dispose();
+  });
 });

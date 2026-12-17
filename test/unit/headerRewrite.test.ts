@@ -19,6 +19,12 @@ describe("removeFrameAncestors", () => {
   it("leaves a CSP without frame-ancestors unchanged", () => {
     expect(removeFrameAncestors("default-src 'self'")).toBe("default-src 'self'");
   });
+
+  it("preserves sibling comma-separated CSP policies when dropping frame-ancestors", () => {
+    expect(removeFrameAncestors("frame-ancestors 'self', default-src 'self'; script-src 'self'")).toBe(
+      "default-src 'self'; script-src 'self'",
+    );
+  });
 });
 
 describe("stripFramingHeaders", () => {
@@ -61,7 +67,10 @@ describe("rewriteSetCookieForLocalhost", () => {
     const out = rewriteSetCookieForLocalhost(["s=1; SameSite=None; Secure"]);
     expect(out[0]).toBe("s=1; SameSite=Lax");
   });
-  it("leaves a plain cookie untouched", () => {
+  it("leaves a plain cookie untouched and preserves cookie names that match attribute names", () => {
     expect(rewriteSetCookieForLocalhost(["a=b; Path=/"])).toEqual(["a=b; Path=/"]);
+    expect(rewriteSetCookieForLocalhost(["domain=1; Domain = evil.test; SameSite = None; Secure"])).toEqual([
+      "domain=1; SameSite=Lax",
+    ]);
   });
 });

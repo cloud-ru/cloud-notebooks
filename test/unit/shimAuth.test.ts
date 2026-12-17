@@ -69,6 +69,7 @@ describe("isAllowedFetchSite", () => {
     ["a cross-site WebSocket", { "sec-fetch-site": "cross-site", "sec-fetch-mode": "websocket" }, false],
     ["a cross-site subresource", { "sec-fetch-site": "cross-site", "sec-fetch-mode": "no-cors" }, false],
     ["a same-site fetch from another localhost port", { "sec-fetch-site": "same-site", "sec-fetch-mode": "cors" }, false],
+    ["a same-site navigation from another localhost port", { "sec-fetch-site": "same-site", "sec-fetch-mode": "navigate" }, false],
     ["a cross-site request without a mode", { "sec-fetch-site": "cross-site" }, false],
   ])("%s → %s", (_label, headers, allowed) => {
     expect(isAllowedFetchSite(headers)).toBe(allowed);

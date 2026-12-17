@@ -218,15 +218,27 @@ export class NotebookViewController {
 /** GET the path on the pod through an SSH channel; true if it returns a usable HTTP response (2xx/3xx). */
 function probeHttp(agent: http.Agent, path: string, timeoutMs = 6000): Promise<boolean> {
   const { promise, resolve } = Promise.withResolvers<boolean>();
-  const req = http.get({ agent, host: "127.0.0.1", port: POD_JUPYTER_PORT, path, timeout: timeoutMs }, (res) => {
-    const status = res.statusCode ?? 0;
-    res.resume(); // drain
-    resolve(status >= 200 && status < 400);
-  });
-  req.on("error", () => resolve(false)); // channel open failure / parse error / reset → not this path
-  req.on("timeout", () => {
+  let settled = false;
+  let timer: NodeJS.Timeout | undefined;
+  const done = (ok: boolean): void => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    resolve(ok);
+  };
+  const req = new http.ClientRequest(
+    { agent, host: "127.0.0.1", port: POD_JUPYTER_PORT, path, method: "GET" },
+    (res) => {
+      const status = res.statusCode ?? 0;
+      req.destroy(); // do not drain potentially unbounded/streaming responses
+      done(status >= 200 && status < 400);
+    },
+  );
+  timer = setTimeout(() => {
     req.destroy();
-    resolve(false);
-  });
+    done(false);
+  }, timeoutMs);
+  req.on("error", () => done(false)); // channel open failure / parse error / reset → not this path
+  req.end();
   return promise;
 }

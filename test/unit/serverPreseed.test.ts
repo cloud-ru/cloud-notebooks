@@ -68,6 +68,20 @@ describe("parseProductJson", () => {
     );
     expect(fork?.serverDataFolderName).toBe(".fork-server");
   });
+
+  it("rejects unsafe quality, data folder, prefix-spoofed updateUrl, or non-HTTPS template", () => {
+    expect(parseProductJson(JSON.stringify({ commit: COMMIT, quality: "stable;id" }))).toBeUndefined();
+    expect(parseProductJson(JSON.stringify({ commit: COMMIT, serverDataFolderName: "../evil" }))).toBeUndefined();
+    expect(parseProductJson(JSON.stringify({ commit: COMMIT, serverDataFolderName: ".vscode$(id)" }))).toBeUndefined();
+    expect(
+      parseProductJson(JSON.stringify({ commit: COMMIT, updateUrl: "https://update.code.visualstudio.com.evil.test" })),
+    ).toBeUndefined();
+    expect(
+      parseProductJson(
+        JSON.stringify({ commit: COMMIT, serverDownloadUrlTemplate: "http://example.com/${commit}/s.tar.gz" }),
+      ),
+    ).toBeUndefined();
+  });
 });
 
 describe("download urls", () => {
@@ -139,35 +153,51 @@ describe("buildInstallScript", () => {
   const paths = remotePaths(stock);
 
   it("extracts to a temp dir and moves into place atomically", () => {
-    const script = buildInstallScript(paths, { serverTar: "/tmp/s.tar.gz", cliTar: "/tmp/c.tar.gz" });
+    const script = buildInstallScript(paths, {
+      serverTar: "/home/jovyan/.stage/s.tar.gz",
+      cliTar: "/home/jovyan/.stage/c.tar.gz",
+      stageDir: "/home/jovyan/.stage",
+    });
     expect(script).toContain("set -e");
-    expect(script).toContain('tar -xzf "/tmp/s.tar.gz" --strip-components=1 -C "$T"');
+    expect(script).toContain("STAGE='/home/jovyan/.stage'");
+    expect(script).toContain(`trap 'rm -rf "$STAGE"' EXIT`);
+    expect(script).toContain("tar -xzf '/home/jovyan/.stage/s.tar.gz' --strip-components=1 -C \"$T\"");
     expect(script).toContain('[ -e "$P/server" ] || mv "$T" "$P/server"');
     expect(script).toContain(`ln -sn "$P/server" "$HOME/.vscode-server/bin/${COMMIT}"`);
-    expect(script).toContain('rm -f "/tmp/s.tar.gz" "/tmp/c.tar.gz"');
+    expect(script).toContain("rm -f '/home/jovyan/.stage/s.tar.gz' '/home/jovyan/.stage/c.tar.gz'");
   });
 
   it("omits server extraction when only the CLI is needed", () => {
-    const script = buildInstallScript(paths, { cliTar: "/tmp/c.tar.gz" });
+    const script = buildInstallScript(paths, { cliTar: "/home/jovyan/.stage/c.tar.gz" });
     expect(script).not.toContain("--strip-components");
     expect(script).not.toContain("/dev/null");
-    expect(script).toContain('tar -xzf "/tmp/c.tar.gz"');
-    expect(script).toContain('rm -f "/tmp/c.tar.gz"');
+    expect(script).toContain("tar -xzf '/home/jovyan/.stage/c.tar.gz'");
+    expect(script).toContain("rm -f '/home/jovyan/.stage/c.tar.gz'");
   });
 
   it("guards the legacy symlink on the server dir actually existing", () => {
-    const script = buildInstallScript(paths, { cliTar: "/tmp/c.tar.gz" });
+    const script = buildInstallScript(paths, { cliTar: "/home/jovyan/.stage/c.tar.gz" });
     expect(script).toContain('if [ -e "$P/server" ] && [ ! -e');
+  });
+
+  it("single-quotes tar paths to block shell expansion and rejects unsafe remote paths", () => {
+    const script = buildInstallScript(paths, { serverTar: "/home/jovyan/$(id)'x.tar.gz" });
+    expect(script).toContain("tar -xzf '/home/jovyan/$(id)'\\''x.tar.gz'");
+    expect(() =>
+      buildInstallScript({ ...paths, serverParentDir: ".vscode$(id)" }, { serverTar: "/home/jovyan/s.tar.gz" }),
+    ).toThrow();
   });
 });
 
 describe("speed probe", () => {
-  it("samples a 2 MiB range through curl with a hard time cap", () => {
+  it("samples a 2 MiB range through curl with a hard time cap and HTTPS-only proto", () => {
     const script = buildSpeedProbeScript("https://example.com/tar");
     expect(script).toContain("-r 0-2097151");
     expect(script).toContain("-m 6");
-    expect(script).toContain("'https://example.com/tar'");
+    expect(script).toContain("--proto =https");
+    expect(script).toContain("-- 'https://example.com/tar'");
     expect(script).toContain("speed=unknown");
+    expect(() => buildSpeedProbeScript("http://example.com/tar")).toThrow();
   });
 
   it("parses curl speed output and rejects unknown/zero/garbage", () => {
@@ -260,10 +290,23 @@ describe("preseedServer decisions", () => {
 
     expect(calls.some((script) => script.includes("speed_download"))).toBe(true);
   });
-  it("seeds through upload and gives the install unpack a long deadline", async () => {
-    const { exec, installDeadlines } = fakeExec({ podSpeed: 1000, cliPresent: true });
+  it("seeds through upload into a private 0700 home staging dir and gives install a long deadline", async () => {
+    const { exec, calls, installDeadlines } = fakeExec({ podSpeed: 1000, cliPresent: true });
+    let createdDir = "";
+    let createdMode: number | undefined;
+    let uploadedPath = "";
     const sftp = {
-      fastPut: (...args: unknown[]) => (args[args.length - 1] as (err?: unknown) => void)(null),
+      mkdir: (dir: string, attrs: { mode?: number }, cb: (err?: unknown) => void) => {
+        createdDir = dir;
+        createdMode = attrs.mode;
+        cb(null);
+      },
+      fastPut: (_local: string, remote: string, _opts: unknown, cb: (err?: unknown) => void) => {
+        uploadedPath = remote;
+        cb(null);
+      },
+      unlink: (_p: string, cb: (err?: unknown) => void) => cb(null),
+      rmdir: (_p: string, cb: (err?: unknown) => void) => cb(null),
       end: () => undefined,
     };
     const result = await preseedServer({
@@ -276,6 +319,11 @@ describe("preseedServer decisions", () => {
     });
     expect(result).toEqual({ status: "seeded", cliSeeded: false });
     expect(installDeadlines).toEqual([600_000]);
+    expect(createdDir).toMatch(/^\/home\/jovyan\/\.cloudru-preseed-[0-9a-f-]+$/);
+    expect(createdMode).toBe(0o700);
+    expect(uploadedPath).toBe(`${createdDir}/server.tar.gz`);
+    expect(uploadedPath).not.toContain("/tmp");
+    expect(calls.at(-1)).toContain(`STAGE='${createdDir}'`);
   });
 
   it("passes cancellation to a stalled probe", async () => {
@@ -305,7 +353,10 @@ describe("preseedServer decisions", () => {
     const started = Promise.withResolvers<void>();
     let ended = false;
     const sftp = {
+      mkdir: (_dir: string, _attrs: unknown, cb: (err?: unknown) => void) => cb(null),
       fastPut: () => { started.resolve(); },
+      unlink: (_p: string, cb: (err?: unknown) => void) => cb(null),
+      rmdir: (_p: string, cb: (err?: unknown) => void) => cb(null),
       end: () => { ended = true; },
     };
     const { exec } = fakeExec({ cliPresent: true });
@@ -408,6 +459,17 @@ describe("chunked download", () => {
     expect(b).toBe(a);
     await Promise.all([a.promise, b.promise]);
     expect(fetches).toBe(1);
+  });
+
+  it("rejects non-HTTPS download URLs and oversized Content-Range responses", async () => {
+    const dest = path.join(tempDir(), "bad.tar.gz");
+    await expect(ensureDownload("http://cdn.example/tar", dest, fetch).promise).rejects.toThrow(/non-HTTPS/i);
+    const hugeFetch: typeof fetch = async () =>
+      new Response(new Uint8Array(10), {
+        status: 206,
+        headers: { "content-range": "bytes 0-9/999999999999", "content-length": "999999999999" },
+      });
+    await expect(ensureDownload("https://cdn.example/tar", dest, hugeFetch).promise).rejects.toThrow(/size limit/i);
   });
 });
 

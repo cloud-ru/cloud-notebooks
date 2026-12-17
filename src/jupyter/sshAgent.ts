@@ -60,7 +60,7 @@ function toSocketLike(stream: Duplex): Duplex {
  */
 class SshTunnelAgent extends http.Agent {
   constructor(private readonly open: () => Promise<Duplex>) {
-    super({ keepAlive: false });
+    super({ keepAlive: false, maxSockets: 64 });
   }
 
   /** Async form: returning `undefined` tells `Agent.createSocket` the callback delivers the socket. */

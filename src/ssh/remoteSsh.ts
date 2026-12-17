@@ -83,7 +83,7 @@ export async function openFullIde(
   const proceed = await preseedVsCodeServer(entry, context, logger, (key) => sshConfig.verifyHostKey(entry.host, entry.port, key));
   if (!proceed || !isCurrent()) return;
 
-  const uri = vscode.Uri.parse(`vscode-remote://ssh-remote+${alias}${REMOTE_HOME}`);
+  const uri = vscode.Uri.from({ scheme: "vscode-remote", authority: `ssh-remote+${alias}`, path: REMOTE_HOME });
   logger.info(`Opening full IDE for ${notebook.name} → ${uri.toString()}`);
   await vscode.commands.executeCommand("vscode.openFolder", uri, { forceNewWindow: true });
 }
@@ -203,11 +203,16 @@ async function writeHostEntry(
 ): Promise<void> {
   if (!isCurrent()) return;
   const sshDir = path.join(os.homedir(), ".ssh");
-  await fs.mkdir(sshDir, { recursive: true });
+  await fs.mkdir(sshDir, { recursive: true, mode: 0o700 });
   const configPath = path.join(sshDir, "config");
 
   const knownHosts = path.join(context.globalStorageUri.fsPath, "known_hosts");
-  await fs.mkdir(context.globalStorageUri.fsPath, { recursive: true });
+  await fs.mkdir(context.globalStorageUri.fsPath, { recursive: true, mode: 0o700 });
+
+  if (!hostKeyLine || /[\r\n\0]/.test(hostKeyLine) || hostKeyLine.startsWith("@")) {
+    throw new Error("Invalid SSH known_hosts entry");
+  }
+  const stanza = formatHostStanza(alias, entry, knownHosts);
 
   let oldHosts = "";
   try {
@@ -226,7 +231,7 @@ async function writeHostEntry(
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
   }
   if (!isCurrent()) return;
-  const next = upsertSshConfigBlock(existing, alias, formatHostStanza(alias, entry, knownHosts));
+  const next = upsertSshConfigBlock(existing, alias, stanza);
   await writeIfUnchanged(configPath, existing, next, isCurrent);
 }
 

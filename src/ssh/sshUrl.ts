@@ -44,7 +44,7 @@ export function regionTypeFromNotebookUrl(url: string | null | undefined): strin
 
 /** Parse the SSH command shown in the console's SSH dialog. */
 export function parseSshCommand(command: string): ParsedSshCommand | undefined {
-  const userHost = command.match(/([A-Za-z0-9._-]+)@([A-Za-z0-9.-]+)/);
+  const userHost = command.match(/([A-Za-z0-9][A-Za-z0-9._-]*)@([A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)/);
   if (!userHost) return undefined;
   const [, user, host] = userHost;
   const dot = user.indexOf(".");
@@ -52,6 +52,7 @@ export function parseSshCommand(command: string): ParsedSshCommand | undefined {
 
   const portMatch = command.match(/-p\s+(\d+)/);
   const port = portMatch ? Number(portMatch[1]) : DEFAULT_SSH_PORT;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return undefined;
   return { host, port, serverName: user.slice(0, dot), accountId: user.slice(dot + 1) };
 }
 

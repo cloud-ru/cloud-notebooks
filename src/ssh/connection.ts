@@ -16,6 +16,8 @@ export interface ExecResult {
 }
 /** Default bound for one remote command; long jobs (e.g. unpacking the server tarball) pass their own. */
 const EXEC_DEADLINE_MS = 120_000;
+/** Cap buffered stdout/stderr from a single exec() so a noisy or malicious pod cannot OOM the host. */
+const MAX_EXEC_OUTPUT_BYTES = 16 * 1024 * 1024;
 
 /**
  * One SSH client to a notebook's gateway, shared by the SFTP file browser and the in-process
@@ -132,12 +134,19 @@ export class SshConnection {
       activeStream = stream;
       let stdout = "";
       let stderr = "";
-      stream.on("data", (chunk: Buffer) => {
-        stdout += chunk.toString("utf8");
-      });
-      stream.stderr.on("data", (chunk: Buffer) => {
-        stderr += chunk.toString("utf8");
-      });
+      let outputBytes = 0;
+      const appendOutput = (chunk: Buffer, target: "stdout" | "stderr"): void => {
+        outputBytes += chunk.length;
+        if (outputBytes > MAX_EXEC_OUTPUT_BYTES) {
+          finish(new Error("SSH command output exceeded the maximum supported size"));
+          stream.destroy();
+          return;
+        }
+        if (target === "stdout") stdout += chunk.toString("utf8");
+        else stderr += chunk.toString("utf8");
+      };
+      stream.on("data", (chunk: Buffer) => appendOutput(chunk, "stdout"));
+      stream.stderr.on("data", (chunk: Buffer) => appendOutput(chunk, "stderr"));
       stream.on("error", (error: Error) => finish(error));
       stream.on("close", (code: number | null) => finish(undefined, { code, stdout, stderr }));
       if (stdin !== undefined) stream.end(stdin);
@@ -180,7 +189,15 @@ export class SshConnection {
       readyTimeout: 30_000,
       keepaliveInterval: 20_000,
       algorithms: {
-        serverHostKey: ["ssh-ed25519", "ecdsa-sha2-nistp256", "rsa-sha2-512", "rsa-sha2-256", "ssh-rsa"],
+        serverHostKey: [
+          "ssh-ed25519",
+          "ecdsa-sha2-nistp256",
+          "ecdsa-sha2-nistp384",
+          "ecdsa-sha2-nistp521",
+          "rsa-sha2-512",
+          "rsa-sha2-256",
+          "ssh-rsa",
+        ],
       },
       hostVerifier: (key: Buffer, verify: VerifyCallback) => {
         void Promise.resolve().then(() => this.config.verifyHostKey?.(key) ?? false)

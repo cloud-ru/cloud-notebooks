@@ -25,6 +25,22 @@ describe("formatHostStanza", () => {
     expect(stanza).toContain("StrictHostKeyChecking yes");
     expect(stanza).toContain('UserKnownHostsFile "/g/known_hosts"');
   });
+  it("escapes % tokens in paths and rejects OpenSSH directive injection", () => {
+    const stanza = formatHostStanza(
+      "cloudru-x",
+      { ...entry, identityFile: "/keys/100%key" },
+      "/g/100%/known_hosts",
+    );
+    expect(stanza).toContain('IdentityFile "/keys/100%%key"');
+    expect(stanza).toContain('UserKnownHostsFile "/g/100%%/known_hosts"');
+    expect(() => formatHostStanza("cloudru-x\nProxyCommand id", entry, "/g/kh")).toThrow();
+    expect(() => formatHostStanza("cloudru-*", entry, "/g/kh")).toThrow();
+    expect(() => formatHostStanza("cloudru-x", { ...entry, host: "a\nProxyCommand id" }, "/g/kh")).toThrow();
+    expect(() => formatHostStanza("cloudru-x", { ...entry, username: "u\nLocalCommand id" }, "/g/kh")).toThrow();
+    expect(() => formatHostStanza("cloudru-x", { ...entry, port: 0 }, "/g/kh")).toThrow();
+    expect(() => formatHostStanza("cloudru-x", { ...entry, port: 70000 }, "/g/kh")).toThrow();
+    expect(() => formatHostStanza("cloudru-x", { ...entry, identityFile: '/k"\nProxyCommand id' }, "/g/kh")).toThrow();
+  });
 });
 
 describe("upsertSshConfigBlock", () => {
@@ -55,6 +71,12 @@ describe("upsertSshConfigBlock", () => {
     const withBoth = upsertSshConfigBlock(withX, "cloudru-y", "Host cloudru-y\n  Port 2");
     expect(withBoth).toContain("cloudru-x");
     expect(withBoth).toContain("cloudru-y");
+  });
+  it("does not expand regex replacement tokens ($&) when updating an existing block", () => {
+    const first = upsertSshConfigBlock("", "cloudru-x", "Host cloudru-x\n  Port 2222");
+    const second = upsertSshConfigBlock(first, "cloudru-x", 'Host cloudru-x\n  IdentityFile "/keys/$&/id"');
+    expect(second).toContain('IdentityFile "/keys/$&/id"');
+    expect(second.match(/# >>> cloud\.ru:cloudru-x >>>/g)).toHaveLength(1);
   });
 });
 
@@ -87,6 +109,16 @@ describe("ensureHostEntry", () => {
 
   it("does not write after context changes", async () => {
     await ensureHostEntry("cloudru-x", entry, context as never, hostKeyLine, () => false);
+    await expect(fs.readFile(path.join(home.path, ".ssh", "config"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("rejects @cert-authority or multiline known_hosts lines without modifying files", async () => {
+    await expect(
+      ensureHostEntry("cloudru-x", entry, context as never, "@cert-authority * ssh-ed25519 AAAA"),
+    ).rejects.toThrow();
+    await expect(
+      ensureHostEntry("cloudru-x", entry, context as never, `${hostKeyLine}\n@cert-authority * ssh-ed25519 AAAA`),
+    ).rejects.toThrow();
     await expect(fs.readFile(path.join(home.path, ".ssh", "config"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
   });
 });

@@ -27,6 +27,13 @@ describe("parseDownloadFileName", () => {
   it("does not throw on malformed percent-encoding and falls back", () => {
     expect(parseDownloadFileName("attachment; filename*=UTF-8''%ZZ", "nb")).toBe("nb.txt");
   });
+
+  it("strips path traversal segments and control characters from Content-Disposition", () => {
+    expect(parseDownloadFileName('attachment; filename="../../.ssh/authorized_keys"', "nb")).toBe("authorized_keys");
+    expect(parseDownloadFileName('attachment; filename="..\\..\\evil.bat"', "nb")).toBe("evil.bat");
+    expect(parseDownloadFileName('attachment; filename=".."', "nb")).toBe("nb.txt");
+    expect(parseDownloadFileName("attachment; filename*=UTF-8''..%2F..%2F.bashrc", "nb")).toBe("nb.txt");
+  });
 });
 
 describe("isoDaysAgo", () => {

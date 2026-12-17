@@ -15,6 +15,7 @@
 //
 // No `vscode` import → unit-testable. All effects are injected via `PreseedDeps`.
 
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Readable, Transform } from "node:stream";
@@ -25,6 +26,49 @@ import type { ExecResult } from "./connection";
 
 const UPDATE_URL = "https://update.code.visualstudio.com";
 const COMMIT_RE = /^[0-9a-f]{40}$/;
+const QUALITY_RE = /^[A-Za-z0-9._-]+$/;
+const DATA_FOLDER_RE = /^\.?[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const SAFE_REL_PATH_RE = /^[A-Za-z0-9._/-]+$/;
+/** Upper bound for downloaded VS Code server/CLI tarballs to prevent OOM/disk exhaustion. */
+const MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024;
+
+function isStockUpdateUrl(url: string): boolean {
+  try {
+    return new URL(url).origin === UPDATE_URL;
+  } catch {
+    return false;
+  }
+}
+
+function assertHttpsUrl(url: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error(`Invalid preseed URL: ${url}`);
+  }
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
+    throw new Error(`Refusing non-HTTPS or credentialed preseed URL: ${parsed.protocol}//${parsed.host}`);
+  }
+  return url;
+}
+
+function assertHttpsResponse(res: Response): void {
+  // Synthetic `new Response(...)` instances in tests leave `res.url` empty; real fetch sets it.
+  if (!res.url) return;
+  assertHttpsUrl(res.url);
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+function assertSafeRelativePath(rel: string): string {
+  if (!rel || rel.startsWith("/") || rel.split("/").includes("..") || !SAFE_REL_PATH_RE.test(rel)) {
+    throw new Error(`Unsafe remote path: ${rel}`);
+  }
+  return rel;
+}
 
 /** Pod egress at or above this → skip pre-seeding, the pod installs faster on its own. */
 export const POD_FAST_THRESHOLD_BPS = 2 * 1024 * 1024;
@@ -77,18 +121,28 @@ export function parseProductJson(text: string): ProductInfo | undefined {
   const commit = typeof raw.commit === "string" ? raw.commit : "";
   if (!COMMIT_RE.test(commit)) return undefined;
   const quality = typeof raw.quality === "string" && raw.quality ? raw.quality : "stable";
+  if (!QUALITY_RE.test(quality)) return undefined;
   const serverDataFolderName =
     typeof raw.serverDataFolderName === "string" && raw.serverDataFolderName
       ? raw.serverDataFolderName
       : ".vscode-server";
+  if (!DATA_FOLDER_RE.test(serverDataFolderName)) return undefined;
   const serverDownloadUrlTemplate =
     typeof raw.serverDownloadUrlTemplate === "string" ? raw.serverDownloadUrlTemplate : undefined;
   const updateUrl = typeof raw.updateUrl === "string" ? raw.updateUrl : undefined;
   // Without a download template we only know the stock Microsoft endpoint; skip unknown forks.
-  if (!serverDownloadUrlTemplate && updateUrl !== undefined && !updateUrl.startsWith(UPDATE_URL)) {
+  if (!serverDownloadUrlTemplate && updateUrl !== undefined && !isStockUpdateUrl(updateUrl)) {
     return undefined;
   }
-  return { commit, quality, serverDataFolderName, serverDownloadUrlTemplate, updateUrl };
+  const info: ProductInfo = { commit, quality, serverDataFolderName, serverDownloadUrlTemplate, updateUrl };
+  if (serverDownloadUrlTemplate) {
+    try {
+      assertHttpsUrl(serverDownloadUrl(info, "x64"));
+    } catch {
+      return undefined;
+    }
+  }
+  return info;
 }
 
 /** Map `uname -m` output to the download-arch token. `undefined` → unsupported pod arch. */
@@ -106,19 +160,19 @@ export function mapArch(unameM: string): "x64" | "arm64" | undefined {
 
 /** Server tarball URL: the product's template when present, else the stock update endpoint. */
 export function serverDownloadUrl(product: ProductInfo, arch: string): string {
-  if (product.serverDownloadUrlTemplate) {
-    return product.serverDownloadUrlTemplate
-      .replaceAll("${commit}", product.commit)
-      .replaceAll("${os}", "linux")
-      .replaceAll("${arch}", arch)
-      .replaceAll("${quality}", product.quality);
-  }
-  return `${UPDATE_URL}/commit:${product.commit}/server-linux-${arch}/${product.quality}`;
+  const url = product.serverDownloadUrlTemplate
+    ? product.serverDownloadUrlTemplate
+        .replaceAll("${commit}", product.commit)
+        .replaceAll("${os}", "linux")
+        .replaceAll("${arch}", arch)
+        .replaceAll("${quality}", product.quality)
+    : `${UPDATE_URL}/commit:${product.commit}/server-linux-${arch}/${product.quality}`;
+  return assertHttpsUrl(url);
 }
 
 /** Standalone CLI tarball URL (static musl build), known only for the stock MS endpoint. */
 export function cliDownloadUrl(product: ProductInfo, arch: string): string | undefined {
-  const stock = product.updateUrl === undefined || product.updateUrl.startsWith(UPDATE_URL);
+  const stock = product.updateUrl === undefined || isStockUpdateUrl(product.updateUrl);
   if (!stock) return undefined;
   return `${UPDATE_URL}/commit:${product.commit}/cli-alpine-${arch}/${product.quality}`;
 }
@@ -150,6 +204,11 @@ export interface RemotePaths {
 }
 
 export function remotePaths(product: ProductInfo): RemotePaths {
+  if (!COMMIT_RE.test(product.commit)) throw new Error(`Invalid commit: ${product.commit}`);
+  if (!QUALITY_RE.test(product.quality)) throw new Error(`Invalid quality: ${product.quality}`);
+  if (!DATA_FOLDER_RE.test(product.serverDataFolderName)) {
+    throw new Error(`Invalid serverDataFolderName: ${product.serverDataFolderName}`);
+  }
   const data = product.serverDataFolderName;
   const parent = `${data}/cli/servers/${qualityDirPrefix(product.quality)}-${product.commit}`;
   return {
@@ -168,13 +227,15 @@ export interface ProbeResult {
   cliPresent: boolean;
 }
 
-/** Script for `sh -s` printing `key=value` lines; paths are `$HOME`-relative and double-quoted. */
+/** Script for `sh -s` printing `key=value` lines; paths are `$HOME`-relative and allowlisted. */
 export function buildProbeScript(paths: RemotePaths): string {
+  const serverDir = assertSafeRelativePath(paths.serverDir);
+  const cliBin = assertSafeRelativePath(paths.cliBin);
   return [
     `printf 'home=%s\\n' "$HOME"`,
     `printf 'arch=%s\\n' "$(uname -m)"`,
-    `if [ -x "$HOME/${paths.serverDir}/node" ]; then printf 'server=present\\n'; else printf 'server=absent\\n'; fi`,
-    `if [ -x "$HOME/${paths.cliBin}" ]; then printf 'cli=present\\n'; else printf 'cli=absent\\n'; fi`,
+    `if [ -x "$HOME/${serverDir}/node" ]; then printf 'server=present\\n'; else printf 'server=absent\\n'; fi`,
+    `if [ -x "$HOME/${cliBin}" ]; then printf 'cli=present\\n'; else printf 'cli=absent\\n'; fi`,
     "",
   ].join("\n");
 }
@@ -201,9 +262,10 @@ export function parseProbeOutput(stdout: string): ProbeResult | undefined {
  * capped at 6 s, printing `speed=<bytes per second>`. Prints `speed=unknown` without curl.
  */
 export function buildSpeedProbeScript(url: string): string {
+  const safeUrl = shellQuote(assertHttpsUrl(url));
   return [
     `if command -v curl >/dev/null 2>&1; then`,
-    `  printf 'speed=%s\\n' "$(curl -sf -m 6 -r 0-2097151 -o /dev/null -w '%{speed_download}' '${url}' || printf 0)"`,
+    `  printf 'speed=%s\\n' "$(curl -sf --proto =https -m 6 -r 0-2097151 -o /dev/null -w '%{speed_download}' -- ${safeUrl} || printf 0)"`,
     `else`,
     `  printf 'speed=unknown\\n'`,
     `fi`,
@@ -226,34 +288,41 @@ export function parseSpeedOutput(stdout: string): number | undefined {
  */
 export function buildInstallScript(
   paths: RemotePaths,
-  remote: { serverTar?: string | undefined; cliTar?: string | undefined },
+  remote: { serverTar?: string | undefined; cliTar?: string | undefined; stageDir?: string | undefined },
 ): string {
-  const lines = ["set -e", `P="$HOME/${paths.serverParentDir}"`, `mkdir -p "$P"`];
+  const serverParentDir = assertSafeRelativePath(paths.serverParentDir);
+  const legacyBinDir = assertSafeRelativePath(paths.legacyBinDir);
+  const cliBin = assertSafeRelativePath(paths.cliBin);
+  const lines = ["set -e"];
+  if (remote.stageDir) {
+    lines.push(`STAGE=${shellQuote(remote.stageDir)}`, `trap 'rm -rf "$STAGE"' EXIT`);
+  }
+  lines.push(`P="$HOME/${serverParentDir}"`, `mkdir -p "$P"`);
   if (remote.serverTar) {
     lines.push(
       `T="$P/.preseed-$$"`,
       `mkdir -p "$T"`,
-      `tar -xzf "${remote.serverTar}" --strip-components=1 -C "$T"`,
+      `tar -xzf ${shellQuote(remote.serverTar)} --strip-components=1 -C "$T"`,
       `[ -e "$P/server" ] || mv "$T" "$P/server"`,
       `rm -rf "$T"`,
     );
   }
   lines.push(
-    `mkdir -p "$(dirname "$HOME/${paths.legacyBinDir}")"`,
-    `if [ -e "$P/server" ] && [ ! -e "$HOME/${paths.legacyBinDir}" ]; then ln -sn "$P/server" "$HOME/${paths.legacyBinDir}"; fi`,
+    `mkdir -p "$(dirname "$HOME/${legacyBinDir}")"`,
+    `if [ -e "$P/server" ] && [ ! -e "$HOME/${legacyBinDir}" ]; then ln -sn "$P/server" "$HOME/${legacyBinDir}"; fi`,
   );
   if (remote.cliTar) {
     lines.push(
       `CT="$P/.preseed-cli-$$"`,
       `mkdir -p "$CT"`,
-      `tar -xzf "${remote.cliTar}" -C "$CT"`,
+      `tar -xzf ${shellQuote(remote.cliTar)} -C "$CT"`,
       `B="$(find "$CT" -maxdepth 1 -type f | head -n 1)"`,
-      `if [ -n "$B" ] && [ ! -e "$HOME/${paths.cliBin}" ]; then chmod +x "$B" && mv "$B" "$HOME/${paths.cliBin}"; fi`,
+      `if [ -n "$B" ] && [ ! -e "$HOME/${cliBin}" ]; then chmod +x "$B" && mv "$B" "$HOME/${cliBin}"; fi`,
       `rm -rf "$CT"`,
     );
   }
   const tars = [remote.serverTar, remote.cliTar].filter((t): t is string => t !== undefined);
-  if (tars.length > 0) lines.push(`rm -f ${tars.map((t) => `"${t}"`).join(" ")}`);
+  if (tars.length > 0) lines.push(`rm -f ${tars.map((t) => shellQuote(t)).join(" ")}`);
   lines.push("");
   return lines.join("\n");
 }
@@ -342,18 +411,34 @@ export async function preseedServer(deps: PreseedDeps): Promise<PreseedResult> {
   }
   throwIfAborted(deps.signal);
 
-  const remoteServerTar = `/tmp/.cloudru-preseed-${product.commit}-server.tar.gz`;
-  const remoteCliTar = cliReady && cliLocal ? `/tmp/.cloudru-preseed-${product.commit}-cli.tar.gz` : undefined;
+  if (!probe.home.startsWith("/") || /[\r\n\0]/.test(probe.home)) {
+    return { status: "skipped", reason: "unrecognized pod home directory" };
+  }
+  const stageDir = path.posix.join(probe.home, `.cloudru-preseed-${randomUUID()}`);
+  const remoteServerTar = path.posix.join(stageDir, "server.tar.gz");
+  const remoteCliTar = cliReady && cliLocal ? path.posix.join(stageDir, "cli.tar.gz") : undefined;
   const sftp = await deps.sftp();
-  if (!probe.serverPresent) {
-    await upload(sftp, serverLocal, remoteServerTar, deps.signal, (done, total) =>
-      report(`передача на ноутбук ${formatMb(done)} из ${formatMb(total)} МБ…`, scale(done, total, 45, 95)),
-    );
+  await sftpMkdir(sftp, stageDir, 0o700);
+  let stagedUploaded = false;
+  try {
+    if (!probe.serverPresent) {
+      await upload(sftp, serverLocal, remoteServerTar, deps.signal, (done, total) =>
+        report(`передача на ноутбук ${formatMb(done)} из ${formatMb(total)} МБ…`, scale(done, total, 45, 95)),
+      );
+    }
+    if (cliLocal && remoteCliTar) {
+      await upload(sftp, cliLocal, remoteCliTar, deps.signal, () => undefined);
+    }
+    throwIfAborted(deps.signal);
+    stagedUploaded = true;
+  } finally {
+    if (!stagedUploaded) {
+      await cleanupRemoteStage(sftp, stageDir, [
+        ...(probe.serverPresent ? [] : [remoteServerTar]),
+        ...(remoteCliTar ? [remoteCliTar] : []),
+      ]);
+    }
   }
-  if (cliLocal && remoteCliTar) {
-    await upload(sftp, cliLocal, remoteCliTar, deps.signal, () => undefined);
-  }
-  throwIfAborted(deps.signal);
 
   report("распаковка сервера…", 96);
   const install = await deps.exec(
@@ -362,6 +447,7 @@ export async function preseedServer(deps: PreseedDeps): Promise<PreseedResult> {
       // A server that is already present only needs the CLI drop; skip re-uploading/unpacking it.
       serverTar: probe.serverPresent ? undefined : remoteServerTar,
       cliTar: remoteCliTar,
+      stageDir,
     }),
     deps.signal,
     INSTALL_DEADLINE_MS,
@@ -493,6 +579,7 @@ async function downloadToFile(
   signal: AbortSignal,
   onProgress: (done: number, total: number | undefined) => void,
 ): Promise<void> {
+  assertHttpsUrl(url);
   if (await fileExists(dest)) {
     onProgress(0, undefined);
     return;
@@ -500,31 +587,37 @@ async function downloadToFile(
   await fs.promises.mkdir(path.dirname(dest), { recursive: true });
 
   // A previous attempt already learned the total → resume the chunked transfer without re-probing.
-  const knownTotal = await readMeta(dest);
-  if (knownTotal !== undefined) {
-    return chunkedDownload(url, dest, knownTotal, undefined, fetchImpl, signal, onProgress);
+  const knownMeta = await readMeta(dest);
+  if (knownMeta !== undefined) {
+    return chunkedDownload(url, dest, knownMeta.total, knownMeta.etag, undefined, fetchImpl, signal, onProgress);
   }
 
   const first = await fetchImpl(url, { headers: { Range: `bytes=0-${CHUNK_SIZE - 1}` }, signal });
+  assertHttpsResponse(first);
   if (!first.ok || !first.body) throw new Error(`GET ${url} → HTTP ${first.status}`);
   const total = first.status === 206 ? parseTotalFromContentRange(first.headers.get("content-range")) : undefined;
   if (total === undefined) {
     // Ranges not supported (plain 200): stream this response sequentially.
     return streamToFile(first, dest, signal, onProgress);
   }
-  await writeMeta(dest, total);
-  return chunkedDownload(url, dest, total, first, fetchImpl, signal, onProgress);
+  const etag = first.headers.get("etag") ?? undefined;
+  await writeMeta(dest, total, etag);
+  return chunkedDownload(url, dest, total, etag, first, fetchImpl, signal, onProgress);
 }
 
 async function chunkedDownload(
   url: string,
   dest: string,
   total: number,
+  expectedEtag: string | undefined,
   firstResponse: Response | undefined,
   fetchImpl: typeof fetch,
   signal: AbortSignal,
   onProgress: (done: number, total: number | undefined) => void,
 ): Promise<void> {
+  if (!Number.isSafeInteger(total) || total <= 0 || total > MAX_DOWNLOAD_BYTES) {
+    throw new Error(`Refusing download exceeding size limit (${total} bytes)`);
+  }
   const chunkCount = Math.max(1, Math.ceil(total / CHUNK_SIZE));
   const chunkBytes = new Array<number>(chunkCount).fill(0);
   const reportSum = (): void => {
@@ -551,12 +644,23 @@ async function chunkedDownload(
       res = firstResponse;
     } else {
       const from = index * CHUNK_SIZE;
-      res = await fetchImpl(url, { headers: { Range: `bytes=${from}-${from + expected - 1}` }, signal });
+      const headers: Record<string, string> = { Range: `bytes=${from}-${from + expected - 1}` };
+      if (expectedEtag) headers["If-Match"] = expectedEtag;
+      res = await fetchImpl(url, { headers, signal });
+      assertHttpsResponse(res);
       if (res.status !== 206 || !res.body) throw new Error(`GET ${url} range ${index} → HTTP ${res.status}`);
+      const resEtag = res.headers.get("etag") ?? undefined;
+      if (expectedEtag && resEtag && resEtag !== expectedEtag) {
+        throw new Error(`GET ${url} range ${index}: ETag changed mid-download`);
+      }
     }
     const counter = new Transform({
       transform(chunk: Buffer, _enc, cb) {
         chunkBytes[index] += chunk.length;
+        if (chunkBytes[index] > expected) {
+          cb(new Error(`GET ${url} range ${index}: response exceeded requested range`));
+          return;
+        }
         reportSum();
         cb(null, chunk);
       },
@@ -620,12 +724,20 @@ async function streamToFile(
   signal: AbortSignal,
   onProgress: (done: number, total: number | undefined) => void,
 ): Promise<void> {
-  const total = Number(res.headers.get("content-length")) || undefined;
+  const rawLen = Number(res.headers.get("content-length"));
+  if (Number.isFinite(rawLen) && rawLen > MAX_DOWNLOAD_BYTES) {
+    throw new Error(`Refusing download exceeding size limit (${rawLen} bytes)`);
+  }
+  const total = Number.isFinite(rawLen) && rawLen > 0 ? rawLen : undefined;
   const partial = `${dest}.partial`;
   let done = 0;
   const counter = new Transform({
     transform(chunk: Buffer, _enc, cb) {
       done += chunk.length;
+      if (done > MAX_DOWNLOAD_BYTES) {
+        cb(new Error("Download exceeded the maximum supported size"));
+        return;
+      }
       onProgress(done, total);
       cb(null, chunk);
     },
@@ -644,21 +756,38 @@ async function streamToFile(
 function parseTotalFromContentRange(header: string | null): number | undefined {
   const match = header?.match(/\/(\d+)\s*$/);
   const total = match ? Number(match[1]) : Number.NaN;
-  return Number.isFinite(total) && total > 0 ? total : undefined;
+  return Number.isSafeInteger(total) && total > 0 && total <= MAX_DOWNLOAD_BYTES ? total : undefined;
 }
 
-async function readMeta(dest: string): Promise<number | undefined> {
+async function readMeta(dest: string): Promise<{ total: number; etag?: string } | undefined> {
   try {
     // Widen `any` from JSON.parse to unknown values; the read below is typeof-checked.
     const raw = JSON.parse(await fs.promises.readFile(`${dest}.meta.json`, "utf8")) as Record<string, unknown>;
-    return typeof raw.total === "number" && raw.total > 0 ? raw.total : undefined;
+    if (typeof raw.total !== "number" || !Number.isSafeInteger(raw.total) || raw.total <= 0 || raw.total > MAX_DOWNLOAD_BYTES) {
+      return undefined;
+    }
+    const etag = typeof raw.etag === "string" && raw.etag ? raw.etag : undefined;
+    return etag ? { total: raw.total, etag } : { total: raw.total };
   } catch {
     return undefined;
   }
 }
 
-async function writeMeta(dest: string, total: number): Promise<void> {
-  await fs.promises.writeFile(`${dest}.meta.json`, JSON.stringify({ total }));
+async function writeMeta(dest: string, total: number, etag?: string): Promise<void> {
+  await fs.promises.writeFile(`${dest}.meta.json`, JSON.stringify(etag ? { total, etag } : { total }));
+}
+
+function sftpMkdir(sftp: SFTPWrapper, dir: string, mode: number): Promise<void> {
+  const { promise, resolve, reject } = Promise.withResolvers<void>();
+  sftp.mkdir(dir, { mode }, (err) => (err ? reject(err) : resolve()));
+  return promise;
+}
+
+async function cleanupRemoteStage(sftp: SFTPWrapper, stageDir: string, files: string[]): Promise<void> {
+  for (const file of files) {
+    await new Promise<void>((resolve) => sftp.unlink(file, () => resolve())).catch(() => undefined);
+  }
+  await new Promise<void>((resolve) => sftp.rmdir(stageDir, () => resolve())).catch(() => undefined);
 }
 
 function upload(

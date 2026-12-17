@@ -32,11 +32,18 @@ describe("parseNotebookUrl", () => {
 });
 
 describe("toAbsoluteNotebookUrl", () => {
-  it("keeps a legacy absolute URL as is", () => {
+  it("keeps a legacy HTTPS absolute URL as is", () => {
     expect(toAbsoluteNotebookUrl("https://k2-nb.ai.cloud.ru/a100-mt/notebook/abc/")).toBe(
       "https://k2-nb.ai.cloud.ru/a100-mt/notebook/abc/",
     );
-    expect(toAbsoluteNotebookUrl("HTTP://example.com/notebook")).toBe("HTTP://example.com/notebook");
+  });
+
+  it("rejects non-HTTPS schemes and embedded credentials", () => {
+    expect(() => toAbsoluteNotebookUrl("http://example.com/notebook")).toThrow();
+    expect(() => toAbsoluteNotebookUrl("HTTP://example.com/notebook")).toThrow();
+    expect(() => toAbsoluteNotebookUrl("javascript:alert(1)")).toThrow();
+    expect(() => toAbsoluteNotebookUrl("file:///etc/passwd")).toThrow();
+    expect(() => toAbsoluteNotebookUrl("https://user:pass@example.com/nb")).toThrow();
   });
 
   it("adds https and a single trailing slash to a bare host", () => {
