@@ -345,7 +345,7 @@
   "dependencies": {
     "http-proxy": "^1.18.1",
     "puppeteer-core": "^26.2.0",
-    "ssh2": "^1.17.0"
+    "ssh2": "^2.0.0"
   },
   "devDependencies": {
     "@types/http-proxy": "^1.17.17",
