@@ -354,7 +354,7 @@
     "@types/vscode": "^1.90.0",
     "@vscode/jupyter-extension": "^1.1.1",
     "esbuild": "^0.28.2",
-    "typescript": "^7.0.2",
+    "typescript": "^7.1.2",
     "vitest": "^5.1.2"
   },
   "pnpm": {
